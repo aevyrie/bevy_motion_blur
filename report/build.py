@@ -90,6 +90,9 @@ SHEETS = [
 # GPU timing: median over 400 frames.
 # Each configuration is timed this many times; the lowest median is kept.
 TIMING_ROUNDS = 3
+# Results per machine, kept in the repository so the page can show machines other than this one.
+# The timing stage writes this machine's entry.
+TIMING_RESULTS = HERE / 'timing.json'
 TIMING = [('tracers', 'Tracers, static camera'), ('test', 'Test scene'), ('jet_track', 'Tracking the jet, whole screen moving')]
 
 
@@ -290,6 +293,19 @@ def stage_timing(force):
             meds = [float((d / f'run{r}' / 'total_ms.txt').read_text()) for r in range(TIMING_ROUNDS)]
             (d / 'total_ms.txt').write_text(str(min(meds)))
             log(f'timing {cfg}/{scene}: {min(meds):.2f} ms (rounds: {", ".join(f"{x:.2f}" for x in meds)})')
+    results = json.loads(TIMING_RESULTS.read_text()) if TIMING_RESULTS.exists() else {}
+    results[machine_name()] = {cfg: {scene: round(float((CACHE / 'timing' / cfg / scene / 'total_ms.txt').read_text()), 2)
+                                     for scene, _ in TIMING} for cfg in ('old', 'new', 'full')}
+    TIMING_RESULTS.write_text(json.dumps(results, indent=2) + '\n')
+    log(f'timing: wrote {machine_name()} to {TIMING_RESULTS}')
+
+
+def machine_name():
+    try:
+        return subprocess.run(['sysctl', '-n', 'machdep.cpu.brand_string'], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        import platform
+        return platform.processor() or platform.machine()
 
 
 def stage_encode(force):
@@ -613,14 +629,17 @@ def stage_html(force):
                        for s, f, _, c in SHEETS)
 
     trows, tgroups = [], []
+    results = json.loads(TIMING_RESULTS.read_text())
+    machines = sorted(results, reverse=True)
     for scene, title in TIMING:
-        files = [CACHE / 'timing' / c / scene / 'total_ms.txt' for c in ('old', 'new', 'full')]
-        vals = [float(f.read_text()) if f.exists() else None for f in files]
-        best = min((v for v in vals if v is not None), default=None)
-        trows.append(f'<tr><td>{title}</td>' + ''.join(
-            '<td>&ndash;</td>' if v is None else f'<td{" class=best" if v == best else ""}>{v:.2f}</td>'
-            for v in vals) + (f'<td>{vals[0] / vals[1]:.1f}&times;</td>' if vals[0] and vals[1] else '<td>&ndash;</td>') + '</tr>')
-        tgroups.append((title, vals))
+        for mach in machines:
+            vals = [results[mach][c].get(scene) for c in ('old', 'new', 'full')]
+            best = min((v for v in vals if v is not None), default=None)
+            short = mach.removeprefix('Apple ')
+            trows.append(f'<tr><td>{title.split(", ")[0]}</td><td>{short}</td>' + ''.join(
+                '<td>&ndash;</td>' if v is None else f'<td{" class=best" if v == best else ""}>{v:.2f}</td>'
+                for v in vals) + (f'<td>{vals[0] / vals[1]:.1f}&times;</td>' if vals[0] and vals[1] else '<td>&ndash;</td>') + '</tr>')
+            tgroups.append((f'{title.split(", ")[0]}, {short}', vals))
     perf_chart = column_bar_chart([(g, v[:2]) for g, v in tgroups], CHART_METHODS, 'Median GPU milliseconds per frame. Lower is better.', ' ms', 2, axis='GPU time per frame (ms)', label=
                            'GPU time of the blur per scene, lower is better')
 
@@ -661,10 +680,10 @@ def stage_html(force):
 <tbody>{''.join(rows)}</tbody></table></div></details>
 {sheets}
 <h2 id="perf">Performance</h2>
-<p>GPU time of the whole blur per frame in milliseconds (lower is better), at 2560&times;1440 on Apple silicon: the median over 400 frames, taking the lowest of three runs. The new filter skips pixels with no motion nearby, so it is cheapest when little of the screen moves. The new filter is shown at its default, half resolution; full resolution costs 20&ndash;55% more, the most when the whole screen moves (see the table).</p>
+<p>GPU time of the whole blur per frame in milliseconds (lower is better), at 2560&times;1440 on two GPUs, an Apple M5 and an Apple M4 Max: the median over 400 frames, taking the lowest of three runs. The new filter skips pixels with no motion nearby, so it gains the most when little of the screen moves. How much it gains depends on the GPU. On the M5 it is 1.5&ndash;2.7&times; faster than the old filter; on the M4 Max it is 1.0&ndash;1.7&times; faster, and with the whole screen moving (tracking the jet) the two cost about the same. The new filter is shown at its default, half resolution. Full resolution costs up to 55% more, the most when the whole screen moves, and on the M4 Max that makes it slower than the old filter there (see the table). On the M4 Max the test scene’s frame times spread by 35% or more within every run, so its numbers there are rough.</p>
 {perf_chart}
 <details class="tv"><summary>Table</summary><div class="tw"><table>
-<thead><tr><th>Scene</th><th>Old</th><th>New, half res (default)</th><th>New, full res</th><th>Default, times faster than old</th></tr></thead>
+<thead><tr><th>Scene</th><th>GPU</th><th>Old</th><th>New, half res (default)</th><th>New, full res</th><th>Default, times faster than old</th></tr></thead>
 <tbody>{''.join(trows)}</tbody></table></div></details>
 <h2 id="how">How it works</h2>
 <p>Two families of post-process motion blur are in use. Both are gathers: each pixel averages samples taken from the frame. What differs is which motion a pixel samples along.</p>
