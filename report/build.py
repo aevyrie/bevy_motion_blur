@@ -47,6 +47,30 @@ SHOWCASE = [
     ('test', 'test', 128, 192, 'Test scene', 'A runner in place, a fast pillar and a box over a plain wall.'),
 ]
 
+# The reel: short shots of Sketchfab dioramas (CC-BY, credited on the page), each with its own camera
+# move or moving prop, picked from a run of every shot for where the two filters differ. Not
+# fetched by `fetch_assets.py`: Sketchfab downloads need an account. Without the models, cached
+# frames are used and a missing reel is skipped.
+REEL_DIORAMAS = ['neko', 'painted', 'cabin', 'forest', 'forest_loner', 'canyon', 'victorian', 'factory',
+                 'tokyo_sunset', 'discworld', 'train']
+REEL_PERIOD = 36
+REEL_PICKS = [11, 16, 43, 48, 50, 52, 56, 68, 77, 78, 86, 88, 90, 92]
+# Frames dropped from the start of each shot: the cut itself, where the previous frame's motion
+# vectors still apply.
+REEL_SKIP = 2
+REEL_TITLE, REEL_CAP = 'Reel', 'Fourteen short shots of seven dioramas: camera moves and props flying past.'
+
+
+def reel_frames():
+    return [k * REEL_PERIOD + i for k in REEL_PICKS for i in range(REEL_SKIP, REEL_PERIOD)]
+
+
+def reel_env():
+    return {**CLIP_ENV, 'MB_REEL': ';'.join(f'eval_dl/sf/{d}.glb' for d in REEL_DIORAMAS),
+            'MB_REEL_PERIOD': str(REEL_PERIOD),
+            'MB_SHOTS': ','.join(f'{k * REEL_PERIOD}-{k * REEL_PERIOD + REEL_PERIOD - 1}' for k in REEL_PICKS)}
+
+
 # Shutter angle: the runner and the jet pass at 60 and 120 fps with a 180 degree shutter, and at
 # 120 fps with the blur sized for 30 fps whatever the frame rate, as Unreal does by default
 # (`r.MotionBlur.TargetFPS` = 30), which at 120 fps is a 720 degree shutter. Scene time runs at
@@ -171,6 +195,24 @@ def stage_render(force):
                 raise RuntimeError(f'{cfg}/{cid}: {n} of {b - a + 1} frames, see {d}/run.log')
             write_stamp(d, key)
             log(f'render {cfg}/{cid}: {n} frames in {time.time() - t0:.0f}s')
+    last = REEL_PICKS[-1] * REEL_PERIOD + REEL_PERIOD - 1
+    for cfg in ('old', 'new'):
+        d = CACHE / 'frames' / cfg / 'reel'
+        env = {**reel_env(), **CONFIGS[cfg]}
+        key = inputs_hash() + json.dumps(env, sort_keys=True)
+        if not force and stamp_ok(d, key):
+            continue
+        if not all((CRATE / 'assets/eval_dl/sf' / f'{m}.glb').exists() for m in REEL_DIORAMAS):
+            log(f'render {cfg}/reel: skipped, the Sketchfab dioramas are not in assets/eval_dl/sf')
+            continue
+        shutil.rmtree(d, ignore_errors=True)
+        t0 = time.time()
+        run_eval(d, env, last_file=f'screenshot-f{last:03d}.png')
+        n = len(list(d.glob('screenshot-*.png')))
+        if n != len(REEL_PICKS) * REEL_PERIOD:
+            raise RuntimeError(f'{cfg}/reel: {n} of {len(REEL_PICKS) * REEL_PERIOD} frames, see {d}/run.log')
+        write_stamp(d, key)
+        log(f'render {cfg}/reel: {n} frames in {time.time() - t0:.0f}s')
 
 
 def stage_shutter(force):
@@ -298,25 +340,30 @@ def stage_encode(force):
     media = OUT / 'media'
     media.mkdir(parents=True, exist_ok=True)
     W, H = 1600, 900
-    for cid, _, a, b, *_ in SHOWCASE:
+    clips = [(cid, list(range(a, b + 1))) for cid, _, a, b, *_ in SHOWCASE]
+    if (CACHE / 'frames' / 'old' / 'reel' / '.stamp').exists() and (CACHE / 'frames' / 'new' / 'reel' / '.stamp').exists():
+        clips.append(('reel', reel_frames()))
+    for cid, frames in clips:
         out = media / f'{cid}.mp4'
-        key = file_hash(CACHE / 'frames' / 'old' / cid / '.stamp') + file_hash(CACHE / 'frames' / 'new' / cid / '.stamp') + f'{W}x{H}crf22'
+        # The reel's dioramas are dense with fine detail, so it takes a higher CRF to stay a sane size.
+        crf = '28' if cid == 'reel' else '22'
+        key = json.dumps(frames) + file_hash(CACHE / 'frames' / 'old' / cid / '.stamp') + file_hash(CACHE / 'frames' / 'new' / cid / '.stamp') + f'{W}x{H}crf{crf}'
         stamp = CACHE / 'encode' / f'{cid}.stamp'
         if not force and out.exists() and stamp.exists() and stamp.read_text() == key:
             continue
         tmp = CACHE / 'encode' / cid
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True)
-        for i, f in enumerate(range(a, b + 1)):
+        for i, f in enumerate(frames):
             st = Image.new('RGB', (W, 2 * H))
             for j, cfg in enumerate(('old', 'new')):
                 im = Image.open(CACHE / 'frames' / cfg / cid / f'screenshot-f{f:03d}.png').convert('RGB')
                 st.paste(im.resize((W, H), Image.LANCZOS), (0, j * H))
             st.save(tmp / f'{i:04d}.png')
-            if i == (b - a) // 2:
+            if i == len(frames) // 2:
                 st.save(media / f'{cid}.jpg', quality=82)
         subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-framerate', '24', '-i', str(tmp / '%04d.png'),
-                        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '22', '-preset', 'slow',
+                        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', crf, '-preset', 'slow',
                         '-movflags', '+faststart', '-an', str(out)], check=True)
         shutil.rmtree(tmp)
         stamp.write_text(key)
@@ -535,40 +582,6 @@ HOLLOW = {'New, full res'}
 SCENE_COLORS = ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b']
 
 
-def line_chart(rows, methods, caption, unit='', digits=1, label=''):
-    """Methods along x, value up y, one line per scene, named at its right end."""
-    W, H, left, right, top, bottom = 900, 400, 56, 230, 24, 44
-    n = len(methods)
-    vmax = max(max(v for v in vals if v is not None) for _, vals in rows)
-    step = next(s for s in (0.5, 1, 2, 5, 10, 20) if vmax / s <= 6)
-    ymax = step * math.ceil(vmax / step)
-    x = lambda i: left + (W - left - right) * i / (n - 1)
-    y = lambda v: top + (H - top - bottom) * (1 - v / ymax)
-    out = [f'<svg class="bars" viewBox="0 0 {W} {H}" role="img" aria-label="{label}">']
-    for k in range(int(round(ymax / step)) + 1):
-        t = k * step
-        out.append(f'<line x1="{left}" x2="{W - right + 10}" y1="{y(t):.1f}" y2="{y(t):.1f}" class="grid"/><text x="{left - 10}" y="{y(t) + 4:.1f}" class="ytick">{t:g}</text>')
-    for i, m in enumerate(methods):
-        out.append(f'<text x="{x(i):.1f}" y="{H - bottom + 24}" class="tick">{m}</text>')
-    ends = []
-    for (name, vals), color in zip(rows, SCENE_COLORS):
-        pts = [(x(i), y(v), v) for i, v in enumerate(vals) if v is not None]
-        out.append(f'<polyline points="{" ".join(f"{px:.1f},{py:.1f}" for px, py, _ in pts)}" fill="none" stroke="{color}" stroke-width="2" stroke-linejoin="round"/>')
-        for (px, py, v), m in zip(pts, methods):
-            out.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4.5" fill="{color}" class="dot"/>'
-                       f'<circle cx="{px:.1f}" cy="{py:.1f}" r="12" class="hit" data-tip="{name} · {m}: {v:.{digits}f}{unit}"/>')
-        ends.append([pts[-1][1], name, color])
-    # End labels, nudged apart so they do not overlap.
-    ends.sort()
-    for k in range(1, len(ends)):
-        ends[k][0] = max(ends[k][0], ends[k - 1][0] + 17)
-    for ly, name, color in ends:
-        out.append(f'<text x="{x(n - 1) + 14:.1f}" y="{ly + 4:.1f}" class="elabel">{name}</text>')
-    out.append('</svg>')
-    legend = ''.join(f'<span><i style="background:{c}"></i>{name}</span>' for (name, _), c in zip(rows, SCENE_COLORS))
-    return f'<figure class="chart"><div class="legend">{legend}</div>{"".join(out)}<div class="tip" hidden></div><figcaption>{caption} Hover a dot for its value.</figcaption></figure>'
-
-
 def column_bar_chart(rows, methods, caption, unit='', digits=1, label='', axis=''):
     """Scenes along x, a bar per method in each scene's group, value up a linear y axis from zero.
     Methods in HOLLOW are drawn hatched."""
@@ -612,102 +625,6 @@ def column_bar_chart(rows, methods, caption, unit='', digits=1, label='', axis='
     return f'<figure class="chart"><div class="legend">{legend}</div>{"".join(out)}<div class="tip" hidden></div><figcaption>{caption} Hover a bar for its value.</figcaption></figure>'
 
 
-def column_dot_chart(rows, methods, caption, unit='', digits=1, label='', axis=''):
-    """Scenes along x, value up a log y axis, a dot per method in each scene's column and a line
-    from its lowest to its highest. Methods in HOLLOW are drawn as rings."""
-    W, H, left, right, top, bottom = 900, 380, 84, 20, 16, 56
-    allv = [v for _, vals in rows for v in vals if v is not None]
-    nice = [b * 10 ** e for e in range(-2, 4) for b in (1, 2, 3, 5)]
-    lo, hi = min(allv) * 0.78, max(allv) * 1.12
-    y = lambda v: top + (H - top - bottom) * (1 - (math.log(v) - math.log(lo)) / (math.log(hi) - math.log(lo)))
-    cw = (W - left - right) / len(rows)
-    out = [f'<svg class="bars" viewBox="0 0 {W} {H}" role="img" aria-label="{label}">',
-           f'<text transform="translate(18 {(top + H - bottom) / 2:.1f}) rotate(-90)" class="axis">{axis}</text>']
-    for t in [t for t in nice if lo <= t <= hi]:
-        out.append(f'<line x1="{left}" x2="{W - right}" y1="{y(t):.1f}" y2="{y(t):.1f}" class="grid"/><text x="{left - 10}" y="{y(t) + 4:.1f}" class="ytick">{t:g}</text>')
-    n = len(methods)
-    for ri, (name, vals) in enumerate(rows):
-        cx = left + cw * (ri + 0.5)
-        present = [v for v in vals if v is not None]
-        words = name.split(', ', 1)
-        out.append(f'<text x="{cx:.1f}" y="{H - bottom + 22}" class="tick">{words[0]}</text>')
-        if len(words) > 1:
-            out.append(f'<text x="{cx:.1f}" y="{H - bottom + 40}" class="tick sub">{words[1]}</text>')
-        out.append(f'<line x1="{cx:.1f}" x2="{cx:.1f}" y1="{y(min(present)):.1f}" y2="{y(max(present)):.1f}" class="track"/>')
-        # Each method sits a little left or right of the line, so equal values do not hide each other.
-        for mi, ((m, color), v) in enumerate(zip(methods, vals)):
-            if v is None:
-                continue
-            px = cx + (mi - (n - 1) / 2) * 9
-            ring = m in HOLLOW
-            out.append(f'<circle cx="{px:.1f}" cy="{y(v):.1f}" r="5.5" fill="{"none" if ring else color}" stroke="{color if ring else "var(--bg)"}" stroke-width="2"/>'
-                       f'<circle cx="{px:.1f}" cy="{y(v):.1f}" r="11" class="hit" data-tip="{name} · {m}: {v:.{digits}f}{unit}"/>')
-    out.append('</svg>')
-    legend = ''.join(f'<span><i style="{"border:2px solid " + c + ";background:none" if n_ in HOLLOW else "background:" + c}"></i>{n_}</span>' for n_, c in methods)
-    return f'<figure class="chart"><div class="legend">{legend}</div>{"".join(out)}<div class="tip" hidden></div><figcaption>{caption} Log scale. Hover a dot for its value.</figcaption></figure>'
-
-
-def dot_chart(rows, methods, caption, unit='', digits=1, label=''):
-    """One row per scene on a shared log axis, a dot per method, a line from the lowest to the
-    highest. A method named 'No blur' is drawn as a hollow ring: a reference, not a contender."""
-    W, left, right, top, rh = 900, 290, 24, 34, 46
-    H = top + len(rows) * rh + 6
-    allv = [v for _, vals in rows for v in vals if v is not None]
-    nice = [b * 10 ** e for e in range(-2, 4) for b in (1, 2, 3, 5)]
-    lo, hi = min(allv) * 0.78, max(allv) * 1.12
-    x = lambda v: left + (W - left - right) * (math.log(v) - math.log(lo)) / (math.log(hi) - math.log(lo))
-    out = [f'<svg class="bars" viewBox="0 0 {W} {H}" role="img" aria-label="{label}">']
-    for t in [t for t in nice if lo <= t <= hi]:
-        out.append(f'<line x1="{x(t):.1f}" x2="{x(t):.1f}" y1="{top - 6}" y2="{H - 6}" class="grid"/><text x="{x(t):.1f}" y="{top - 12}" class="tick">{t:g}</text>')
-    for ri, (name, vals) in enumerate(rows):
-        y = top + ri * rh + rh / 2
-        present = [v for v in vals if v is not None]
-        out.append(f'<text x="{left - 14}" y="{y + 5:.1f}" class="glabel">{name}</text>')
-        out.append(f'<line x1="{x(min(present)):.1f}" x2="{x(max(present)):.1f}" y1="{y}" y2="{y}" class="track"/>')
-        # Each method sits a little above or below the line, so equal scores do not hide each other.
-        n = len(methods)
-        for mi, ((m, color), v) in enumerate(zip(methods, vals)):
-            if v is None:
-                continue
-            cy = y + (mi - (n - 1) / 2) * 6
-            ring = m in HOLLOW
-            out.append(f'<circle cx="{x(v):.1f}" cy="{cy:.1f}" r="5.5" fill="{"none" if ring else color}" stroke="{color if ring else "var(--bg)"}" stroke-width="2"/>'
-                       f'<circle cx="{x(v):.1f}" cy="{cy:.1f}" r="11" class="hit" data-tip="{name} · {m}: {v:.{digits}f}{unit}"/>')
-    out.append('</svg>')
-    legend = ''.join(f'<span><i style="{"border:2px solid " + c + ";background:none" if n in HOLLOW else "background:" + c}"></i>{n}</span>' for n, c in methods)
-    return f'<figure class="chart"><div class="legend">{legend}</div>{"".join(out)}<div class="tip" hidden></div><figcaption>{caption} Log scale. Hover a dot for its value.</figcaption></figure>'
-
-
-def bar_chart(groups, series, caption='Error (RMSE) from ground truth, 0&ndash;255 display scale. Lower is better.', unit='', digits=1, label='RMSE from ground truth per scene and frame, lower is better'):
-    """Horizontal grouped bars, one group per scene and frame, one bar per series; lower is better."""
-    W, left, right, top = 900, 290, 20, 34
-    bar, gap, group_gap = 10, 2, 16
-    gh = len(series) * (bar + gap) - gap
-    H = top + len(groups) * (gh + group_gap) + 10
-    vmax = max(max(x for x in v if x is not None) for _, v in groups)
-    step = next(s for s in (0.5, 1, 2, 5, 10, 20) if vmax / s <= 8)
-    xmax = step * math.ceil(vmax / step)
-    x = lambda v: left + (W - left - right) * v / xmax
-    out = [f'<svg class="bars" viewBox="0 0 {W} {H}" role="img" aria-label="{label}">']
-    for k in range(int(round(xmax / step)) + 1):
-        t = k * step
-        out.append(f'<line x1="{x(t):.1f}" x2="{x(t):.1f}" y1="{top - 6}" y2="{H - 10}" class="grid"/><text x="{x(t):.1f}" y="{top - 12}" class="tick">{t:g}</text>')
-    for gi, (label, vals) in enumerate(groups):
-        y0 = top + gi * (gh + group_gap)
-        out.append(f'<text x="{left - 12}" y="{y0 + gh / 2 + 5:.1f}" class="glabel">{label}</text>')
-        for si, ((name, color), v) in enumerate(zip(series, vals)):
-            if v is None:
-                continue
-            y = y0 + si * (bar + gap)
-            x0, x1 = x(0), max(x(v), x(0) + 4)
-            r = 4
-            d = f'M{x0:.1f},{y} H{x1 - r:.1f} Q{x1:.1f},{y} {x1:.1f},{y + r} V{y + bar - r} Q{x1:.1f},{y + bar} {x1 - r:.1f},{y + bar} H{x0:.1f} Z'
-            out.append(f'<path d="{d}" fill="{color}"/><rect class="hit" x="{x0:.1f}" y="{y - 1}" width="{W - right - x0:.1f}" height="{bar + 2}" data-tip="{label} · {name}: {v:.{digits}f}{unit}"/>')
-    out.append('</svg>')
-    legend = ''.join(f'<span><i style="background:{c}"></i>{n}</span>' for n, c in series)
-    return f'<figure class="chart"><div class="legend">{legend}</div>{"".join(out)}<div class="tip" hidden></div><figcaption>{caption} Hover a bar for its value.</figcaption></figure>'
-
-
 def stage_html(force):
     media = OUT / 'media'
     media.mkdir(parents=True, exist_ok=True)
@@ -717,7 +634,8 @@ def stage_html(force):
     scenes = '\n'.join(f'''<div class="scene"><h3>{title} <span>{cap}</span></h3>
 <div class="stage split" data-poster="media/{cid}.jpg"><video src="media/{cid}.mp4" muted loop playsinline preload="auto"></video><canvas width="1600" height="900" role="img" aria-label="{title}: old filter on the left, new on the right; Split, Old and New below change the view"></canvas><i class="divider"></i><span class="badge bo">Old</span><span class="badge bn">New</span></div>
 <div class="ctl" role="group" aria-label="{title} playback"><button type="button" class="pp" aria-label="Pause">❚❚</button><button type="button" class="sb" aria-label="Back one frame">⏮</button><button type="button" class="sf" aria-label="Forward one frame">⏭</button><input type="range" class="scrub" min="0" max="0" step="1" value="0" aria-label="Frame"><span class="fr">0/0</span><select class="rate" aria-label="Speed"><option value="0.125">⅛×</option><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option></select><i class="sep"></i><span class="ab" role="group" aria-label="Filter shown"><button type="button" data-show="split" aria-pressed="true">Split</button><button type="button" data-show="old" aria-pressed="false">Old</button><button type="button" data-show="new" aria-pressed="false">New</button></span></div></div>'''
-                       for cid, _, _, _, title, cap in SHOWCASE)
+                       for cid, title, cap in [(c, t, cp) for c, _, _, _, t, cp in SHOWCASE]
+                       + ([('reel', REEL_TITLE, REEL_CAP)] if (OUT / 'media' / 'reel.mp4').exists() else []))
     shutter_clips = '\n'.join(
         f'<div class="fpsrow" data-rate="{rate}"><h3>{name}</h3><div class="fpsgrid">'
         + ''.join(f'<figure><video src="media/{cid}.mp4" poster="media/{cid}.jpg" muted playsinline preload="auto"></video><figcaption>{label}</figcaption></figure>'
@@ -827,7 +745,7 @@ def stage_html(force):
 <li>At 8 samples some grain remains where a fast object’s blur fades out; TAA only partly removes it there.</li>
 </ul>
 </section>
-<footer>Assets: Poly Haven textures and HDRIs (CC0); “Mig-23 MLD” by citizensnip and “Volkswagen I.D.R” by CassioFernandes (CC-BY 4.0, via Sketchfab); Soldier (Mixamo, via the three.js examples).</footer>
+<footer>Assets: Poly Haven textures and HDRIs (CC0); “Mig-23 MLD” by citizensnip and “Volkswagen I.D.R” by CassioFernandes (CC-BY 4.0, via Sketchfab); Soldier (Mixamo, via the three.js examples). Reel: <a href="https://sketchfab.com/3d-models/stylized-hand-painted-scene-30ddd6d6d8a6491d8b52975c19968099">“Stylized hand painted scene”</a> by Sander Vander Meiren; <a href="https://sketchfab.com/3d-models/dae-diorama-forest-loner-racing-d07f6f63202440739a95d80a0e93e9b6">“DAE Diorama - Forest Loner &amp; Racing”</a> by Julian; <a href="https://sketchfab.com/3d-models/shift-happens-canyon-diorama-ffd36dfbfda8432d97388988883f6295">“Shift Happens - Canyon Diorama”</a> by Klonk Games; <a href="https://sketchfab.com/3d-models/victorian-mansion-hallway-67a9db195292442cb979e0b38d965087">“Victorian Mansion Hallway”</a> by jadenmercado57; <a href="https://sketchfab.com/3d-models/geometry-panic-factory-be628e5de2ad45e7ac8c436217234342">“Geometry Panic! || Factory”</a> by dark_igorek; <a href="https://sketchfab.com/3d-models/littlest-tokyo-sunset-3d-editor-challenge-6fb1409c2459463ea8a5781dbf31a0a2">“Littlest Tokyo Sunset - 3D Editor Challenge”</a> by Phil_XG; <a href="https://sketchfab.com/3d-models/discworld-68e64b0835424fef9d597191bd5cdd29">“Discworld”</a> by Jakub Proszowski (CC-BY 4.0, via Sketchfab).</footer>
 <script>{JS}
 // Chart tooltips.
 for(const fig of document.querySelectorAll('figure.chart')){{
