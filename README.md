@@ -40,9 +40,9 @@ not, that run was disturbed; the other rounds usually cover for it. `--force` re
 
 ### Results: Apple M4 Max
 
-Measured on 2026-12-14 on an Apple M4 Max (macOS 27, Metal), with this repository at `6a88bf4` and
-`motion-blur-eval-base` at `f87f125`. Each value is the lowest of the 3 rounds' medians, in
-milliseconds of GPU time for the blur pass.
+Measured on 2026-12-14 on an Apple M4 Max with the native build (macOS 27, Metal, not the web
+build), with this repository at `6a88bf4` and `motion-blur-eval-base` at `f87f125`. Each value is
+the lowest of the 3 rounds' medians, in milliseconds of GPU time for the blur pass.
 
 | Scene | `old` (built-in) | `full` (this filter) | `new` (this filter, half res) |
 |---|---|---|---|
