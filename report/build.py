@@ -88,6 +88,8 @@ SHEETS = [
 ]
 
 # GPU timing: median over 400 frames.
+# Each configuration is timed this many times; the lowest median is kept.
+TIMING_ROUNDS = 3
 TIMING = [('tracers', 'Tracers, static camera'), ('test', 'Test scene'), ('jet_track', 'Tracking the jet, whole screen moving')]
 
 
@@ -259,24 +261,35 @@ def stage_score(force):
 
 
 def stage_timing(force):
+    """Each configuration is timed TIMING_ROUNDS times, interleaved so that a slow spell on the GPU
+    falls on different configurations, and keeps its lowest median: a disturbance only adds time."""
+    for rnd in range(TIMING_ROUNDS):
+        for scene, _ in TIMING:
+            for cfg in ('old', 'full', 'new'):
+                d = CACHE / 'timing' / cfg / scene
+                rd = d / f'run{rnd}'
+                env = {**CONFIGS[cfg], 'MB_GPU_TIMING': '1', 'MB_TIMING_WINDOW': '400', 'MB_SHOTS': '500', 'MB_SCENE': scene}
+                key = inputs_hash() + json.dumps(env, sort_keys=True)
+                if not force and stamp_ok(rd, key):
+                    continue
+                shutil.rmtree(rd, ignore_errors=True)
+                run_eval(rd, env)
+                for f in rd.glob('screenshot-*'):
+                    f.unlink()
+                text = (rd / 'run.log').read_text(errors='replace')
+                m = re.findall(r'MBTIMING\[final\] pass=total .*?p10=([\d.]+) med=([\d.]+) p90=([\d.]+)', text)
+                if not m:
+                    raise RuntimeError(f'no timing in {rd}/run.log')
+                p10, med, p90 = map(float, m[-1])
+                (rd / 'total_ms.txt').write_text(str(med))
+                write_stamp(rd, key)
+                log(f'timing {cfg}/{scene} round {rnd + 1}: {med:.2f} ms (p10 {p10:.2f}, p90 {p90:.2f})')
     for scene, _ in TIMING:
         for cfg in ('old', 'full', 'new'):
             d = CACHE / 'timing' / cfg / scene
-            env = {**CONFIGS[cfg], 'MB_GPU_TIMING': '1', 'MB_TIMING_WINDOW': '400', 'MB_SHOTS': '500', 'MB_SCENE': scene}
-            key = inputs_hash() + json.dumps(env, sort_keys=True)
-            if not force and stamp_ok(d, key):
-                continue
-            shutil.rmtree(d, ignore_errors=True)
-            run_eval(d, env)
-            for f in d.glob('screenshot-*'):
-                f.unlink()
-            text = (d / 'run.log').read_text(errors='replace')
-            med = [float(m) for m in re.findall(r'MBTIMING\[final\] pass=total .*?med=([\d.]+)', text)]
-            if not med:
-                raise RuntimeError(f'no timing in {d}/run.log')
-            (d / 'total_ms.txt').write_text(str(med[-1]))
-            write_stamp(d, key)
-            log(f'timing {cfg}/{scene}: {med[-1]:.2f} ms')
+            meds = [float((d / f'run{r}' / 'total_ms.txt').read_text()) for r in range(TIMING_ROUNDS)]
+            (d / 'total_ms.txt').write_text(str(min(meds)))
+            log(f'timing {cfg}/{scene}: {min(meds):.2f} ms (rounds: {", ".join(f"{x:.2f}" for x in meds)})')
 
 
 def stage_encode(force):

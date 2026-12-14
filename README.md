@@ -28,14 +28,15 @@ python3 -m venv .venv && .venv/bin/pip install numpy pillow imageio-ffmpeg
 
 The timing runs three scenes (`tracers`, `test`, `jet_track`) in three configurations: the
 built-in filter (`old`), and this filter at full and at half resolution (`full`, `new`). Each run
-is headless at 2560×1440, and its result is the median GPU time over 400 frames. They run one
-after another and take a few minutes in all. Each run's median is printed, and kept in
-`report/cache/timing/<config>/<scene>/`. Close other GPU-heavy apps while it runs.
+is headless at 2560×1440 and measures the median GPU time over 400 frames. Each configuration is
+timed 3 times, interleaved with the others, and keeps its lowest median, since a disturbance only
+adds time. The 27 runs take about 9 minutes. Every run's median is printed, and the results are
+kept in `report/cache/timing/<config>/<scene>/`. Close other GPU-heavy apps while it runs.
 
 Runs are occasionally disturbed: a burst of slow frames, from other GPU work or clock changes, can
 pull a median up by 2× or more. The last `MBTIMING[final]` line of each run's `run.log` gives
 `min`, `p10`, `med` and `p90`: in a clean run they are within about 20% of each other. If one is
-not, rerun the timing; `--force` redoes every run.
+not, that run was disturbed; the other rounds usually cover for it. `--force` redoes every run.
 
 ## Running one scene
 
