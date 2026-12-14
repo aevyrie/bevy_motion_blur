@@ -32,6 +32,11 @@ is headless at 2560×1440, and its result is the median GPU time over 400 frames
 after another and take a few minutes in all. Each run's median is printed, and kept in
 `report/cache/timing/<config>/<scene>/`. Close other GPU-heavy apps while it runs.
 
+Runs are occasionally disturbed: a burst of slow frames, from other GPU work or clock changes, can
+pull a median up by 2× or more. The last `MBTIMING[final]` line of each run's `run.log` gives
+`min`, `p10`, `med` and `p90`: in a clean run they are within about 20% of each other. If one is
+not, rerun the timing; `--force` redoes every run.
+
 ## Running one scene
 
 The eval is configured with environment variables. For example, to watch the jet scene with this
