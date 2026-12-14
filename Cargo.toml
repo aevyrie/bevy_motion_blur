@@ -1,0 +1,25 @@
+[package]
+name = "bevy_mb_reconstruction"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Set once for every target, so there is only ever one build configuration. `webgpu` only affects
+# the web build; `bluenoise_texture` gives motion blur blue noise instead of a dot pattern.
+# Stock Bevy plus GPU timing hooks around its built-in motion blur pass, so the built-in filter (the
+# baseline) and this one can be timed in the same build. Nothing else is changed.
+bevy = { git = "https://github.com/aevyrie/bevy", branch = "motion-blur-eval-base", features = ["webgpu", "bluenoise_texture", "equirectangular_cubemap", "jpeg"] }
+
+# Only for the temporary GPU timing helper (`src/gpu_timing.rs`). Same version as Bevy's. Native
+# only, so that the web build's wgpu backends are exactly Bevy's defaults.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = "30.0.2"
+
+# The web demo's HTML controls call into the example. Same version as Bevy's.
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen = "0.2.130"
+
+[[example]]
+name = "motion_blur_eval"
+path = "examples/motion_blur_eval.rs"

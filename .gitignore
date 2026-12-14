@@ -1,0 +1,7 @@
+target
+target-web
+report/cache
+report/out
+# Created by report/fetch_assets.py (or a symlink to a Bevy checkout's assets).
+assets
+.venv
