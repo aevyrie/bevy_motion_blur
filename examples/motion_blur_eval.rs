@@ -512,7 +512,10 @@ fn setup_camera(
             let both = env("MB_CAMBLUR").unwrap_or(1.0);
             motion_blur.camera_rotation_blur = env("MB_CAMROT").unwrap_or(both);
             motion_blur.camera_translation_blur = env("MB_CAMMOVE").unwrap_or(both);
-            motion_blur.half_resolution = std::env::var("MB_HALFRES").is_ok();
+            // The report's runs pick the resolution with MB_HALFRES. The web demo has no
+            // environment, so it starts at the plugin's default.
+            motion_blur.half_resolution =
+                std::env::var("MB_HALFRES").is_ok() || cfg!(target_arch = "wasm32");
             camera.insert(motion_blur);
         }
     }

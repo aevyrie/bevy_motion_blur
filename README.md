@@ -52,6 +52,21 @@ resolution, its default in the report. The scene names and other `MB_*` options 
 `examples/motion_blur_eval.rs`. Only the timed scenes' assets are fetched by
 `fetch_assets.py`; the other scenes need further downloads.
 
+## Web demo
+
+The web demo runs the eval in the browser, with HTML controls over the viewport for the scene, the
+implementation and the blur settings. It needs a browser with WebGPU, and the assets from
+`fetch_assets.py`. It offers only the scenes whose assets that script fetches. To build and serve it:
+
+```bash
+rustup target add wasm32-unknown-unknown
+web/build.sh
+python3 -m http.server -d target-web
+```
+
+Then open <http://localhost:8000>. Switching scenes reloads the page, and the page keeps the blur
+settings across the reload.
+
 ## Asset credits
 
 - MiG-23 model by citizensnip, CC-BY-4.0 (via Objaverse).
