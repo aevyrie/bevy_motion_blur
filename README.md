@@ -38,6 +38,22 @@ pull a median up by 2× or more. The last `MBTIMING[final]` line of each run's `
 `min`, `p10`, `med` and `p90`: in a clean run they are within about 20% of each other. If one is
 not, that run was disturbed; the other rounds usually cover for it. `--force` redoes every run.
 
+### Results: Apple M4 Max
+
+Measured on 2026-12-14 on an Apple M4 Max (macOS 27, Metal), with this repository at `6a88bf4` and
+`motion-blur-eval-base` at `f87f125`. Each value is the lowest of the 3 rounds' medians, in
+milliseconds of GPU time for the blur pass.
+
+| Scene | `old` (built-in) | `full` (this filter) | `new` (this filter, half res) |
+|---|---|---|---|
+| `tracers` | 0.54 | 0.35 | 0.32 |
+| `test` | 0.89 | 0.66 | 0.66 |
+| `jet_track` | 0.56 | 0.67 | 0.54 |
+
+The `test` scene's numbers are less reliable. All 9 of its runs, for every configuration, have a
+p10 to p90 spread of 35% or more, and an earlier single run on this machine measured `full` at
+0.54 ms and `new` at 0.45 ms. The other two scenes stayed within 0.03 ms across rounds and runs.
+
 ## Running one scene
 
 The eval is configured with environment variables. For example, to watch the jet scene with this
