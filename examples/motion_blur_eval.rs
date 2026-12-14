@@ -232,6 +232,7 @@ fn main() {
                 animate_run.run_if(resource_equals(Scene::Run)),
                 animate_reel.run_if(resource_exists::<Reel>),
                 animate_motion_graphics.run_if(resource_equals(Scene::Motion)),
+                orbit_camera.run_if(resource_exists::<Orbit>),
                 play_controls.run_if(resource_exists::<Play>),
                 hold_paused_frame.run_if(resource_exists::<Play>),
             )
@@ -287,6 +288,9 @@ struct Clock {
     schedule: Option<Vec<u32>>,
     /// Runs of consecutive captured frames that animation time is anchored to.
     anchors: Vec<(u32, u32, f32)>,
+    /// In play mode, the scene time shown this frame, in frames of 1/60 s (see `Play::time`).
+    /// It replaces the frame count, which runs at the display's refresh rate.
+    play_time: Option<f32>,
 }
 
 /// Frames to capture, from `MB_SHOTS`: comma separated frames or inclusive ranges, like `60,90-120`.
@@ -325,6 +329,9 @@ fn sparse_schedule() -> Option<Vec<u32>> {
 
 impl Clock {
     fn frame(&self) -> Option<u32> {
+        if let Some(t) = self.play_time {
+            return Some(t as u32);
+        }
         let i = self.start.and_then(|s| self.frame.checked_sub(s))?;
         let Some(schedule) = &self.schedule else {
             return Some(i);
@@ -340,6 +347,9 @@ impl Clock {
     /// that a captured frame shows the same pose at any time scale and only the motion between
     /// frames changes.
     fn t(&self) -> f32 {
+        if let Some(t) = self.play_time {
+            return t / 60.0;
+        }
         let f = self.frame().unwrap_or(0) as f32;
         let anchor = self.anchors.iter().copied().find(|&(a, b, _)| f <= b as f32 + 0.5 && f + 3.5 >= a as f32);
         let anchor = anchor.map(|(_, _, m)| m).unwrap_or(f);
@@ -353,9 +363,13 @@ static TIME_SCALE: std::sync::OnceLock<std::sync::atomic::AtomicU32> = std::sync
 fn time_scale_cell() -> &'static std::sync::atomic::AtomicU32 {
     TIME_SCALE.get_or_init(|| {
         let v: f32 = std::env::var("MB_TIMESCALE").ok().and_then(|v| v.parse().ok())
-            // The web demo runs in real time with a long shutter instead: as much blur per frame,
-            // on objects slow enough to watch.
-            .unwrap_or(if cfg!(target_arch = "wasm32") { 1.0 } else { 4.0 });
+            // Play mode, and so the web demo, runs in real time with a long shutter instead: as
+            // much blur per frame, on objects slow enough to watch.
+            .unwrap_or(if cfg!(target_arch = "wasm32") || std::env::var("MB_PLAY").is_ok() {
+                1.0
+            } else {
+                4.0
+            });
         std::sync::atomic::AtomicU32::new(v.to_bits())
     })
 }
@@ -387,13 +401,25 @@ fn tick_clock(
     asset_server: Res<AssetServer>,
     roots: Query<&WorldAssetRoot>,
     images: Res<Assets<Image>>,
-    play: Option<Res<Play>>,
+    play: Option<ResMut<Play>>,
+    time: Res<Time>,
 ) {
-    clock.frame = frame.0 - play.as_ref().map_or(0, |p| p.held_frames);
-    // Paused, every other frame renders the frame before, offscreen (see `hold_paused_frame`), so
-    // the paused frame keeps its motion and its blur.
-    if play.is_some_and(|p| p.paused && frame.0 % 2 == 1) {
-        clock.frame = clock.frame.saturating_sub(1);
+    clock.frame = frame.0;
+    if let Some(mut play) = play
+        && clock.start.is_some()
+    {
+        if !play.paused {
+            play.step = time.delta_secs() * 60.0 * time_scale();
+            play.time += play.step;
+        }
+        // Paused, every other frame renders the step before, offscreen (see `hold_paused_frame`),
+        // so the paused frame keeps its motion and its blur.
+        let shown = if play.paused && frame.0 % 2 == 1 {
+            (play.time - play.step).max(0.0)
+        } else {
+            play.time
+        };
+        clock.play_time = Some(shown);
     }
     if clock.start.is_some() {
         return;
@@ -575,6 +601,7 @@ fn setup_camera(
     }
     if play {
         commands.insert_resource(Play::default());
+        commands.insert_resource(Orbit::default());
     }
     // The web page has its own HTML controls.
     if play && !cfg!(target_arch = "wasm32") {
@@ -597,15 +624,81 @@ fn setup_camera(
 }
 
 /// Interactive mode (`MB_PLAY`): renders to the window, with keys to switch scenes and settings.
-#[derive(Resource, Default)]
+#[derive(Resource)]
 struct Play {
-    /// Frames the scene clock has been held back by pausing and restarting.
-    held_frames: u32,
+    /// Scene time in frames of 1/60 s. It follows real time scaled by the speed setting, so
+    /// playback speed does not depend on the display's refresh rate.
+    time: f32,
+    /// How far `time` moved on the last frame that was not paused. A paused frame shows the motion
+    /// of this step.
+    step: f32,
     paused: bool,
+}
+
+impl Default for Play {
+    fn default() -> Self {
+        Play { time: 0.0, step: 1.0, paused: false }
+    }
 }
 
 #[derive(Component)]
 struct PlayOverlay;
+
+/// In play mode, the camera you orbited to. Once you move the camera it stays under your control,
+/// also while the scene plays, until you reset the view.
+#[derive(Resource, Default)]
+struct Orbit(Option<OrbitCamera>);
+
+struct OrbitCamera {
+    pivot: Vec3,
+    yaw: f32,
+    pitch: f32,
+    distance: f32,
+    /// The scene's camera when you took over, which resetting the view restores.
+    home: Transform,
+}
+
+/// Left drag orbits, right or middle drag pans, and the wheel zooms. This runs after the scenes'
+/// own camera animation, so it overrides it.
+fn orbit_camera(
+    buttons: Res<ButtonInput<MouseButton>>,
+    motion: Res<bevy::input::mouse::AccumulatedMouseMotion>,
+    scroll: Res<bevy::input::mouse::AccumulatedMouseScroll>,
+    mut orbit: ResMut<Orbit>,
+    mut camera: Single<&mut Transform, With<Camera3d>>,
+) {
+    let rotate = buttons.pressed(MouseButton::Left);
+    let pan = buttons.pressed(MouseButton::Right) || buttons.pressed(MouseButton::Middle);
+    let zoom = match scroll.unit {
+        bevy::input::mouse::MouseScrollUnit::Line => scroll.delta.y,
+        bevy::input::mouse::MouseScrollUnit::Pixel => scroll.delta.y / 100.0,
+    };
+    let drag = motion.delta;
+    if orbit.0.is_none() && ((rotate || pan) && drag != Vec2::ZERO || zoom != 0.0) {
+        let home = **camera;
+        let distance = home.translation.length().max(5.0);
+        let (yaw, pitch, _) = home.rotation.to_euler(EulerRot::YXZ);
+        orbit.0 = Some(OrbitCamera {
+            pivot: home.translation + home.forward() * distance,
+            yaw,
+            pitch,
+            distance,
+            home,
+        });
+    }
+    let Some(o) = orbit.0.as_mut() else { return };
+    if rotate {
+        o.yaw -= drag.x * 0.005;
+        o.pitch = (o.pitch - drag.y * 0.005).clamp(-1.5, 1.5);
+    }
+    let rotation = Quat::from_euler(EulerRot::YXZ, o.yaw, o.pitch, 0.0);
+    if pan {
+        o.pivot += rotation * Vec3::new(-drag.x, drag.y, 0.0) * o.distance * 0.0015;
+    }
+    o.distance = (o.distance * (-zoom * 0.1).exp()).clamp(0.2, 500.0);
+    camera.rotation = rotation;
+    camera.translation = o.pivot + rotation * Vec3::Z * o.distance;
+}
 
 /// While paused, renders every other frame (the frame before the paused one, which only provides
 /// the motion vectors) to an offscreen image of the window's size, so the window keeps showing
@@ -685,6 +778,7 @@ fn play_controls(
         (Has<bevy::anti_alias::taa::TemporalAntiAliasing>, Has<bevy::anti_alias::smaa::Smaa>),
         With<Camera3d>,
     >,
+    mut orbit: ResMut<Orbit>,
 ) {
     let digits = [
         KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5,
@@ -703,23 +797,26 @@ fn play_controls(
     }
     let web = std::mem::take(&mut *WEB_INPUT.lock().unwrap());
     let web = |name: &str| web.iter().rev().find(|(n, _)| n == name).map(|(_, v)| *v);
-    if play.paused {
-        play.held_frames += 1;
-    }
     if keys.just_pressed(KeyCode::KeyP) {
         play.paused = !play.paused;
     }
     if let Some(paused) = web("paused") {
         play.paused = paused > 0.0;
     }
+    if (keys.just_pressed(KeyCode::KeyV) || web("resetview").is_some())
+        && let Some(o) = orbit.0.take()
+        && let Ok(camera) = cameras.single()
+    {
+        commands.entity(camera).insert(o.home);
+    }
     let scene_frame = clock.frame();
-    if let (Some(target), Some(current)) = (web("seek"), scene_frame) {
+    if let (Some(target), Some(_)) = (web("seek"), scene_frame) {
         // Jump to a scene frame and hold it there.
-        play.held_frames = (play.held_frames as i64 + current as i64 - target as i64).max(0) as u32;
+        play.time = target;
         play.paused = true;
     }
     if keys.just_pressed(KeyCode::KeyR) || web("restart").is_some() || scene_frame.is_some_and(|f| f >= PLAY_LOOP_FRAMES) {
-        play.held_frames += scene_frame.unwrap_or(0);
+        play.time = 0.0;
     }
     let cell = time_scale_cell();
     let mut scale = time_scale();
@@ -830,7 +927,7 @@ fn play_controls(
         .as_ref()
         .map_or((false, 0.0), |b| (b.half_resolution, b.camera_rotation_blur));
     *WEB_STATE.lock().unwrap() = format!(
-        r#"{{"impl":"{}","frame":{},"loading":{},"shutter":{},"samples":{},"speed":{},"paused":{},"half":{},"camblur":{},"aa":{}}}"#,
+        r#"{{"impl":"{}","frame":{},"loading":{},"shutter":{},"samples":{},"speed":{},"paused":{},"half":{},"camblur":{},"aa":{},"orbit":{}}}"#,
         if new_blur.is_some() { "new" } else { "old" },
         scene_frame.unwrap_or(0),
         scene_frame.is_none(),
@@ -841,6 +938,7 @@ fn play_controls(
         half,
         camblur,
         anti_aliasing.single().map_or(0, |(taa, smaa)| if taa { 2 } else if smaa { 1 } else { 0 }),
+        orbit.0.is_some(),
     );
     if let Ok(mut text) = overlay.single_mut() {
         let current = PLAY_SCENES
@@ -848,7 +946,7 @@ fn play_controls(
             .position(|n| scene_name(&scene) == *n)
             .map_or(0, |i| i + 1);
         text.0 = format!(
-            "{} ({}/9)  frame {}{}\n1-9  scene: {}\nSpace  blur on/off   Up/Down  shutter: {:.2}\nLeft/Right  samples: {}   M  switch old/new\n[ ]  speed: {}x   P  pause{}   R  restart{}",
+            "{} ({}/9)  frame {}{}\n1-9  scene: {}\nSpace  blur on/off   Up/Down  shutter: {:.2}\nLeft/Right  samples: {}   M  switch old/new\n[ ]  speed: {}x   P  pause{}   R  restart{}\nDrag  orbit   Right drag  pan   Wheel  zoom   V  reset view",
             label,
             current,
             scene_frame.unwrap_or(0),

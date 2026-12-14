@@ -110,6 +110,13 @@
     <button id="restart">Restart</button>
   </div>
   <div class="hint">Dragging the frame slider pauses on that frame.</div>
+
+  <h2>Camera</h2>
+  <div class="buttons">
+    <button id="resetview">Reset view</button>
+  </div>
+  <div class="hint">In the viewport: drag to orbit, right-drag to pan, scroll to zoom. The view stays
+    where you leave it while the scene plays.</div>
 </aside>
 
 <script type="module">
@@ -194,6 +201,9 @@ for (const id of ['impl', 'aa']) {
 }
 $('pause').onclick = () => set('paused', state && state.paused ? 0 : 1);
 $('restart').onclick = () => set('restart', 1);
+$('resetview').onclick = () => set('resetview', 1);
+// Right-drag pans the camera, so the browser's context menu must not open over the viewport.
+$('bevy').addEventListener('contextmenu', (e) => e.preventDefault());
 
 function showPanel(shown) {
   $('panel').classList.toggle('hidden', !shown);
@@ -232,6 +242,7 @@ function show() {
   $('half').checked = state.half;
   $('new-only').classList.toggle('disabled', state.impl !== 'new');
   $('pause').textContent = state.paused ? 'Play' : 'Pause';
+  $('resetview').disabled = !state.orbit;
   for (const b of $('impl').querySelectorAll('button')) {
     b.classList.toggle('on', (b.dataset.v === '1') === (state.impl === 'new'));
   }
