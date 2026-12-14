@@ -791,7 +791,7 @@ def stage_html(force):
 <tbody>{''.join(rows)}</tbody></table></div></details>
 {sheets}
 <h2 id="perf">Performance</h2>
-<p>Median GPU time of the whole blur per frame in milliseconds (lower is better), over 400 frames at 2560&times;1440 on Apple silicon. The new filter skips pixels with no motion nearby, so it is cheapest when little of the screen moves. The new filter is shown at its default, half resolution; full resolution costs 10&ndash;60% more, the most when the whole screen moves (see the table).</p>
+<p>GPU time of the whole blur per frame in milliseconds (lower is better), at 2560&times;1440 on Apple silicon: the median over 400 frames, taking the lowest of three runs. The new filter skips pixels with no motion nearby, so it is cheapest when little of the screen moves. The new filter is shown at its default, half resolution; full resolution costs 20&ndash;55% more, the most when the whole screen moves (see the table).</p>
 {perf_chart}
 <details class="tv"><summary>Table</summary><div class="tw"><table>
 <thead><tr><th>Scene</th><th>Old</th><th>New, half res (default)</th><th>New, full res</th><th>Default, times faster than old</th></tr></thead>
