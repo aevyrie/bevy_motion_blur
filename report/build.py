@@ -404,7 +404,7 @@ p b{color:var(--ink)}
 nav{display:flex;gap:18px;padding:10px 0 0;font-size:15px}
 a{color:var(--sky)}
 .show{margin:28px 0 0}
-.chart{margin:18px 0 8px;position:relative}.chart figcaption{color:var(--mute);font-size:14px;margin-top:4px}
+.chart{margin:18px 0 8px;position:relative}.charthead{margin:28px 0 -6px;font-size:17px;font-weight:600}.chart figcaption{color:var(--mute);font-size:14px;margin-top:4px}
 .legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;color:var(--ink);margin-bottom:6px}
 .legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
 svg.bars{width:100%;height:auto;display:block}
@@ -554,13 +554,14 @@ HOLLOW = {'New, full res'}
 SCENE_COLORS = ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b']
 
 
-def column_bar_chart(rows, methods, caption, unit='', digits=1, label='', axis=''):
+def column_bar_chart(rows, methods, caption, unit='', digits=1, label='', axis='', ymax=None):
     """Scenes along x, a bar per method in each scene's group, value up a linear y axis from zero.
     Methods in HOLLOW are drawn hatched."""
     W, H, left, right, top, bottom = 900, 380, 84, 20, 16, 56
     allv = [v for _, vals in rows for v in vals if v is not None]
-    step = next(s for s in (1, 2, 5, 10, 20, 50) if max(allv) / s <= 6)
-    ymax = step * math.ceil(max(allv) / step)
+    top_v = max(allv) if ymax is None else ymax
+    step = next(s for s in (0.5, 1, 2, 5, 10, 20, 50) if top_v / s <= 6)
+    ymax = step * math.ceil(top_v / step)
     y = lambda v: top + (H - top - bottom) * (1 - v / ymax)
     gw = (W - left - right) / len(rows)
     n = len(methods)
@@ -643,8 +644,14 @@ def stage_html(force):
                 '<td>&ndash;</td>' if v is None else f'<td{" class=best" if v == best else ""}>{v:.2f}</td>'
                 for v in vals) + (f'<td>{vals[0] / vals[1]:.1f}&times;</td>' if vals[0] and vals[1] else '<td>&ndash;</td>') + '</tr>')
             tgroups.append((f'{title.split(", ")[0]}, {short}', vals))
-    perf_chart = column_bar_chart([(g, v[:2]) for g, v in tgroups], CHART_METHODS, 'Median GPU milliseconds per frame. Lower is better.', ' ms', 2, axis='GPU time per frame (ms)', label=
-                           'GPU time of the blur per scene, lower is better')
+    # One chart per machine, on the same scale, so the machines compare by eye.
+    peak = max(results[m][c][sc] for m in machines for c in ('old', 'new') for sc, _ in TIMING)
+    perf_chart = '\n'.join(
+        f'<h3 class="charthead">{mach}</h3>' + column_bar_chart(
+            [(title, [results[mach][c][scene] for c in ('old', 'new')]) for scene, title in TIMING], CHART_METHODS,
+            f'{mach}: median GPU milliseconds per frame. Lower is better.', ' ms', 2, axis='GPU time per frame (ms)',
+            label=f'GPU time of the blur per scene on the {mach}, lower is better', ymax=peak)
+        for mach in machines)
 
     html = f'''<!DOCTYPE html>
 <html lang="en">
