@@ -34,18 +34,20 @@ CONFIGS = {
     'full': {'MB_IMPL': 'new'},
 }
 
-# The showcase: every clip simulates a 24 fps camera with a 180 degree shutter.
-CLIP_ENV = {'MB_TIMESCALE': '2.5', 'MB_SHUTTER': '0.5', 'MB_MSAA': '1', 'MB_SPARSE': '1'}
+# The showcase: every clip is 60 fps with a 360 degree shutter, open the whole frame. Scene time
+# runs at 60 eval frames per second times MB_TIMESCALE, so a time scale of 1 is real time at 60 fps.
+CLIP_FPS = 60
+CLIP_ENV = {'MB_TIMESCALE': '1.0', 'MB_SHUTTER': '1.0', 'MB_MSAA': '1', 'MB_SPARSE': '1'}
 SHOWCASE = [
     # (id, eval scene, first frame, last frame, title, caption)
-    ('motion', 'motion', 1, 60, 'Motion graphics', 'Flat 2D shapes under an orthographic camera: a propeller, sliding bars, a bouncing ball, a turning ring of dots and a logo sting.'),
-    ('tracers', 'tracers', 74, 106, 'Tracers', 'Coloured rounds crossing the sky past a static camera.'),
-    ('run', 'run', 44, 76, 'Runner, close up', 'A runner passing just in front of the camera.'),
-    ('turn', 'car_turn', 50, 74, 'Car turn', 'A race car cornering at 30 m/s past a static camera.'),
-    ('jet', 'jet', 52, 72, 'Jet pass', 'A MiG-23 passing at 250 m/s.'),
-    ('blast', 'destruction', 37, 67, 'Blast', 'Blocks flung out of an explosion against the sky.'),
-    ('jettrack', 'jet_track', 48, 72, 'Tracking the jet', 'The camera turns to follow the jet.'),
-    ('test', 'test', 128, 192, 'Test scene', 'A runner in place, a fast pillar and a box over a plain wall.'),
+    ('motion', 'motion', 1, 150, 'Motion graphics', 'Flat 2D shapes under an orthographic camera: a propeller, sliding bars, a bouncing ball, a turning ring of dots and a logo sting.'),
+    ('tracers', 'tracers', 50, 130, 'Tracers', 'Coloured rounds crossing the sky past a static camera.'),
+    ('run', 'run', 20, 100, 'Runner, close up', 'A runner passing just in front of the camera.'),
+    ('turn', 'car_turn', 32, 92, 'Car turn', 'A race car cornering at 30 m/s past a static camera.'),
+    ('jet', 'jet', 37, 87, 'Jet pass', 'A MiG-23 passing at 250 m/s.'),
+    ('blast', 'destruction', 14, 90, 'Blast', 'Blocks flung out of an explosion against the sky.'),
+    ('jettrack', 'jet_track', 30, 90, 'Tracking the jet', 'The camera turns to follow the jet.'),
+    ('test', 'test', 80, 240, 'Test scene', 'A runner in place, a fast pillar and a box over a plain wall.'),
 ]
 
 # Shutter angle: the runner and the jet pass at 60 and 120 fps with a 180 degree shutter, and at
@@ -335,7 +337,7 @@ def stage_encode(force):
             st.save(tmp / f'{i:04d}.png')
             if i == (b - a) // 2:
                 st.save(media / f'{cid}.jpg', quality=82)
-        subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-framerate', '24', '-i', str(tmp / '%04d.png'),
+        subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-framerate', str(CLIP_FPS), '-i', str(tmp / '%04d.png'),
                         '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '22', '-preset', 'slow',
                         '-movflags', '+faststart', '-an', str(out)], check=True)
         shutil.rmtree(tmp)
@@ -468,7 +470,6 @@ footer{margin-bottom:40px}
 
 JS = r'''
 {
-  const FPS=24;
   // Each clip holds the old filter above the new one; a canvas shows either half, or old left of
   // the divider and new right of it, from the same decoded frame.
   const clips=[...document.querySelectorAll('.scene')].filter(sc=>sc.querySelector('.stage')).map(sc=>{
@@ -476,7 +477,7 @@ JS = r'''
     const c={st,ctl,v:st.querySelector('video'),cv:st.querySelector('canvas'),dv:st.querySelector('.divider'),
       pp:ctl.querySelector('.pp'),scrub:ctl.querySelector('.scrub'),fr:ctl.querySelector('.fr'),rate:ctl.querySelector('.rate'),
       ab:[...ctl.querySelectorAll('[data-show]')],x:0.5,show:'split',paused:false,visible:false,img:new Image(),
-      fps:+st.dataset.fps||24,single:st.classList.contains('single')};
+      fps:+st.dataset.fps||60,single:st.classList.contains('single')};
     c.ctx=c.cv.getContext('2d');c.img.src=st.dataset.poster;c.img.onload=()=>draw(c);return c;});
   const frames=c=>Math.round((c.v.duration||0)*c.fps);
   const frameOf=c=>Math.floor(c.v.currentTime*c.fps+1e-3);
@@ -674,7 +675,7 @@ def stage_html(force):
 {scenes}
 </div>
 <section>
-<p>Clips simulate a 24 fps camera with a 180&deg; shutter and play at real speed, rendered at 2560&times;1440 with MSAA and no TAA. The new filter is at its defaults: 8 samples, half resolution. Keys act on the clip in the middle of the window: <b>s</b> for split, <b>o</b>/<b>n</b> or <b>f</b> to flip, space to pause, &larr; &rarr; to step a frame, [ ] for speed.</p>
+<p>Clips are 60 fps with a 360&deg; shutter, open for the whole of each frame, and play at real speed, rendered at 2560&times;1440 with MSAA and no TAA. The new filter is at its defaults: 8 samples, half resolution. Keys act on the clip in the middle of the window: <b>s</b> for split, <b>o</b>/<b>n</b> or <b>f</b> to flip, space to pause, &larr; &rarr; to step a frame, [ ] for speed.</p>
 <h2 id="shutter">Shutter angle and frame rate</h2>
 <p>A camera’s shutter is open for part of each frame: a 180&deg; shutter for half of it. Film is shot at 24 fps with a 180&deg; shutter, which is where the familiar look of motion blur in movies comes from. Blur is how far things move while the shutter is open, so at the same shutter angle, doubling the frame rate halves the blur in each frame. Motion reads the same overall, with each frame sharper and twice as many of them. <code>shutter_angle</code> works the same way: it is the fraction of the frame the shutter is open, and the blur follows each frame’s own motion.</p>
 <p>Some engines instead keep blur the same length at any frame rate. Unreal Engine sizes it for 30 fps by default (<code>r.MotionBlur.TargetFPS</code>), so at 120 fps every frame is blurred as if the shutter stayed open for twice the frame’s own length (a 720&deg; shutter): fast motion smears. Each clip plays at its own frame rate, and each row’s clips loop together. On a 60&nbsp;Hz display the 120 fps clips show every other frame at 1×; at ½× or slower they show every frame.</p>
