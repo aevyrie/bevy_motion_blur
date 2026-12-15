@@ -38,6 +38,7 @@ CONFIGS = {
 CLIP_ENV = {'MB_TIMESCALE': '2.5', 'MB_SHUTTER': '0.5', 'MB_MSAA': '1', 'MB_SPARSE': '1'}
 SHOWCASE = [
     # (id, eval scene, first frame, last frame, title, caption)
+    ('motion', 'motion', 1, 60, 'Motion graphics', 'Flat 2D shapes under an orthographic camera: a propeller, sliding bars, a bouncing ball, a turning ring of dots and a logo sting.'),
     ('tracers', 'tracers', 74, 106, 'Tracers', 'Coloured rounds crossing the sky past a static camera.'),
     ('run', 'run', 44, 76, 'Runner, close up', 'A runner passing just in front of the camera.'),
     ('turn', 'car_turn', 50, 74, 'Car turn', 'A race car cornering at 30 m/s past a static camera.'),

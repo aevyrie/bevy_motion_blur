@@ -2711,9 +2711,9 @@ fn spawn_motion_graphics(
             Transform::from_xyz(i as f32 * 0.8, 0.0, -0.9),
         ));
     }
-    // A three-bladed propeller.
+    // A three-bladed propeller, in the middle of the frame where a split view divides it.
     let blade = meshes.add(Capsule2d::new(0.22, 1.5));
-    let hub = Vec3::new(-5.0, 1.5, 0.0);
+    let hub = Vec3::new(0.0, 0.6, 0.0);
     for k in 0..3 {
         let angle = k as f32 * TAU / 3.0;
         commands.spawn((
@@ -2764,7 +2764,7 @@ fn spawn_motion_graphics(
         Mesh3d(meshes.add(Rectangle::new(1.4, 1.4))),
         MeshMaterial3d(violet.clone()),
         Transform::default(),
-        Graphic::Sting(Vec3::new(0.0, 1.6, 0.2)),
+        Graphic::Sting(Vec3::new(-5.0, 2.9, 0.2)),
     ));
 }
 
@@ -2784,7 +2784,7 @@ fn animate_motion_graphics(clock: Res<Clock>, mut shapes: Query<(&Graphic, &mut 
             }
             Graphic::Bounce(offset) => {
                 let u = (t + offset).rem_euclid(2.0);
-                let x = -6.0 + 6.0 * u;
+                let x = -7.0 + 2.0 * u;
                 let phase = (u * 2.0).fract();
                 let y = -1.6 + 3.2 * 4.0 * phase * (1.0 - phase);
                 Transform::from_xyz(x, y, 0.3)
