@@ -301,9 +301,12 @@ def stage_timing(force):
 
 
 def machine_name():
+    """The chip and, on a Mac, the model: 'M5 MacBook Air'."""
     try:
-        return subprocess.run(['sysctl', '-n', 'machdep.cpu.brand_string'], capture_output=True, text=True, check=True).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
+        hw = subprocess.run(['system_profiler', 'SPHardwareDataType'], capture_output=True, text=True, check=True).stdout
+        field = lambda k: re.search(rf'{k}: (.+)', hw).group(1).strip()
+        return f"{field('Chip').removeprefix('Apple ')} {field('Model Name')}"
+    except (OSError, subprocess.CalledProcessError, AttributeError):
         import platform
         return platform.processor() or platform.machine()
 
@@ -630,12 +633,12 @@ def stage_html(force):
 
     trows, tgroups = [], []
     results = json.loads(TIMING_RESULTS.read_text())
-    machines = sorted(results, reverse=True)
+    machines = sorted(results, key=lambda m: -results[m]['old'][TIMING[0][0]])
     for scene, title in TIMING:
         for mach in machines:
             vals = [results[mach][c].get(scene) for c in ('old', 'new', 'full')]
             best = min((v for v in vals if v is not None), default=None)
-            short = mach.removeprefix('Apple ')
+            short = mach
             trows.append(f'<tr><td>{title.split(", ")[0]}</td><td>{short}</td>' + ''.join(
                 '<td>&ndash;</td>' if v is None else f'<td{" class=best" if v == best else ""}>{v:.2f}</td>'
                 for v in vals) + (f'<td>{vals[0] / vals[1]:.1f}&times;</td>' if vals[0] and vals[1] else '<td>&ndash;</td>') + '</tr>')
@@ -680,7 +683,7 @@ def stage_html(force):
 <tbody>{''.join(rows)}</tbody></table></div></details>
 {sheets}
 <h2 id="perf">Performance</h2>
-<p>GPU time of the whole blur per frame in milliseconds (lower is better), at 2560&times;1440 on two GPUs, an Apple M5 and an Apple M4 Max: the median over 400 frames, taking the lowest of three runs. The new filter skips pixels with no motion nearby, so it gains the most when little of the screen moves. How much it gains depends on the GPU. On the M5 it is 1.5&ndash;2.7&times; faster than the old filter; on the M4 Max it is 1.0&ndash;1.7&times; faster, and with the whole screen moving (tracking the jet) the two cost about the same. The new filter is shown at its default, half resolution. Full resolution costs up to 55% more, the most when the whole screen moves, and on the M4 Max that makes it slower than the old filter there (see the table). On the M4 Max the test scene’s frame times spread by 35% or more within every run, so its numbers there are rough.</p>
+<p>GPU time of the whole blur per frame in milliseconds (lower is better), at 2560&times;1440 on two Macs at either end of Apple’s range: an M5 MacBook Air and an M4 Max. Each value is the median over 400 frames, taking the lowest of three runs. The new filter skips pixels with no motion nearby, so it gains the most when little of the screen moves, and it gains far more on the Air’s small GPU. On the M5 MacBook Air it is 1.5&ndash;2.7&times; faster than the old filter; on the M4 Max it is 1.0&ndash;1.7&times; faster, and with the whole screen moving (tracking the jet) the two cost about the same. The new filter is shown at its default, half resolution. Full resolution costs up to 55% more, the most when the whole screen moves, and on the M4 Max that makes it slower than the old filter there (see the table). On the M4 Max the test scene’s frame times spread by 35% or more within every run, so its numbers there are rough.</p>
 {perf_chart}
 <details class="tv"><summary>Table</summary><div class="tw"><table>
 <thead><tr><th>Scene</th><th>GPU</th><th>Old</th><th>New, half res (default)</th><th>New, full res</th><th>Default, times faster than old</th></tr></thead>
