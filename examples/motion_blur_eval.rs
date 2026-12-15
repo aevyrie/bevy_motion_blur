@@ -412,12 +412,15 @@ fn tick_clock(
             play.step = time.delta_secs() * 60.0 * time_scale();
             play.time += play.step;
         }
-        // Paused, every other frame renders the step before, offscreen (see `hold_paused_frame`),
-        // so the paused frame keeps its motion and its blur.
-        let shown = if play.paused && frame.0 % 2 == 1 {
-            (play.time - play.step).max(0.0)
+        if !play.holds_pair(frame.0) {
+            play.held = play.time;
+        }
+        // Paused, the first frame of each pair renders the step before, offscreen (see
+        // `hold_paused_frame`), so the paused frame keeps its motion and its blur.
+        let shown = if play.paused && !play.holds_pair(frame.0) {
+            (play.held - play.step).max(0.0)
         } else {
-            play.time
+            play.held
         };
         clock.play_time = Some(shown);
     }
@@ -632,12 +635,23 @@ struct Play {
     /// How far `time` moved on the last frame that was not paused. A paused frame shows the motion
     /// of this step.
     step: f32,
+    /// The time the current paused frame pair shows, taken from `time` at the start of each pair.
+    /// A seek in the middle of a pair would otherwise give the shown frame the wrong motion.
+    held: f32,
     paused: bool,
 }
 
 impl Default for Play {
     fn default() -> Self {
-        Play { time: 0.0, step: 1.0, paused: false }
+        Play { time: 0.0, step: 1.0, held: 0.0, paused: false }
+    }
+}
+
+impl Play {
+    /// Whether this frame is the second of a paused pair, the one on screen. It must keep the
+    /// scene time and camera of the first, offscreen frame (see `hold_paused_frame`).
+    fn holds_pair(&self, frame: u32) -> bool {
+        self.paused && frame.is_multiple_of(2)
     }
 }
 
@@ -650,12 +664,37 @@ struct PlayOverlay;
 struct Orbit(Option<OrbitCamera>);
 
 struct OrbitCamera {
+    /// Where your input has moved the camera to.
+    target: OrbitPose,
+    /// Where the camera is. It eases toward `target` while the scene plays: mouse input arrives
+    /// less often than frames render, and a camera that moves only on some frames gets camera
+    /// blur only on those frames, which flickers.
+    current: OrbitPose,
+    /// The scene's camera when you took over, which resetting the view restores.
+    home: Transform,
+}
+
+#[derive(Clone, Copy)]
+struct OrbitPose {
     pivot: Vec3,
     yaw: f32,
     pitch: f32,
     distance: f32,
-    /// The scene's camera when you took over, which resetting the view restores.
-    home: Transform,
+}
+
+impl OrbitPose {
+    fn rotation(&self) -> Quat {
+        Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0)
+    }
+
+    fn lerp(self, to: OrbitPose, s: f32) -> OrbitPose {
+        OrbitPose {
+            pivot: self.pivot.lerp(to.pivot, s),
+            yaw: self.yaw + (to.yaw - self.yaw) * s,
+            pitch: self.pitch + (to.pitch - self.pitch) * s,
+            distance: self.distance + (to.distance - self.distance) * s,
+        }
+    }
 }
 
 /// Left drag orbits, right or middle drag pans, and the wheel zooms. This runs after the scenes'
@@ -664,6 +703,9 @@ fn orbit_camera(
     buttons: Res<ButtonInput<MouseButton>>,
     motion: Res<bevy::input::mouse::AccumulatedMouseMotion>,
     scroll: Res<bevy::input::mouse::AccumulatedMouseScroll>,
+    play: Res<Play>,
+    frame: Res<bevy::diagnostic::FrameCount>,
+    time: Res<Time>,
     mut orbit: ResMut<Orbit>,
     mut camera: Single<&mut Transform, With<Camera3d>>,
 ) {
@@ -678,26 +720,37 @@ fn orbit_camera(
         let home = **camera;
         let distance = home.translation.length().max(5.0);
         let (yaw, pitch, _) = home.rotation.to_euler(EulerRot::YXZ);
-        orbit.0 = Some(OrbitCamera {
+        let pose = OrbitPose {
             pivot: home.translation + home.forward() * distance,
             yaw,
             pitch,
             distance,
-            home,
-        });
+        };
+        orbit.0 = Some(OrbitCamera { target: pose, current: pose, home });
     }
     let Some(o) = orbit.0.as_mut() else { return };
+    let t = &mut o.target;
     if rotate {
-        o.yaw -= drag.x * 0.005;
-        o.pitch = (o.pitch - drag.y * 0.005).clamp(-1.5, 1.5);
+        t.yaw -= drag.x * 0.005;
+        t.pitch = (t.pitch - drag.y * 0.005).clamp(-1.5, 1.5);
     }
-    let rotation = Quat::from_euler(EulerRot::YXZ, o.yaw, o.pitch, 0.0);
     if pan {
-        o.pivot += rotation * Vec3::new(-drag.x, drag.y, 0.0) * o.distance * 0.0015;
+        t.pivot += t.rotation() * Vec3::new(-drag.x, drag.y, 0.0) * t.distance * 0.0015;
     }
-    o.distance = (o.distance * (-zoom * 0.1).exp()).clamp(0.2, 500.0);
+    t.distance = (t.distance * (-zoom * 0.1).exp()).clamp(0.2, 500.0);
+    // Paused, the camera moves only at the start of a frame pair, so the paused frame shows the
+    // scene's motion and none of the camera's.
+    if play.paused {
+        if !play.holds_pair(frame.0) {
+            o.current = o.target;
+        }
+    } else {
+        o.current = o.current.lerp(o.target, 1.0 - (-time.delta_secs() * 20.0).exp());
+    }
+    // Written on every frame, also when held, because the scene's camera animation ran first.
+    let rotation = o.current.rotation();
     camera.rotation = rotation;
-    camera.translation = o.pivot + rotation * Vec3::Z * o.distance;
+    camera.translation = o.current.pivot + rotation * Vec3::Z * o.current.distance;
 }
 
 /// While paused, renders every other frame (the frame before the paused one, which only provides
@@ -716,7 +769,7 @@ fn hold_paused_frame(
         return;
     };
     let size = window.physical_size().max(UVec2::ONE);
-    let offscreen = play.paused && frame.0 % 2 == 1;
+    let offscreen = play.paused && !play.holds_pair(frame.0);
     let wanted = if offscreen {
         if scratch.as_ref().is_none_or(|(_, s)| *s != size) {
             let image = Image::new_target_texture(
