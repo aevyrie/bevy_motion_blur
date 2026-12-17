@@ -507,10 +507,20 @@ JS = r'''
   const setShow=(c,s)=>{if(c.single)return;c.show=s;c.st.classList.remove('split','old','new');c.st.classList.add(s);
     c.ab.forEach(b=>b.setAttribute('aria-pressed',b.dataset.show===s));draw(c);};
   const flip=c=>setShow(c,c.show==='old'?'new':'old');
-  const io=new IntersectionObserver(es=>es.forEach(e=>{const c=clips.find(c=>c.st===e.target);c.visible=e.isIntersecting;apply(c);}),{rootMargin:'200px'});
+  // Only one player runs at a time: the clip or frame-rate row nearest the middle of the window.
+  // Several high-resolution 60 fps videos decoding at once stutter; the rest hold their frame.
+  let focused;
+  const focus=()=>{let best=null,d=1e9;
+    for(const el of [...clips.map(c=>c.st),...document.querySelectorAll('.fpsrow')]){const r=el.getBoundingClientRect();
+      if(r.bottom<=0||r.top>=innerHeight)continue;const m=Math.abs((r.top+r.bottom)/2-innerHeight/2);if(m<d){d=m;best=el;}}
+    if(best===focused)return;focused=best;
+    clips.forEach(c=>{c.visible=c.st===best;apply(c);});
+    dispatchEvent(new CustomEvent('mbfocus',{detail:best}));};
+  let queued=false;const queue=()=>{if(!queued){queued=true;requestAnimationFrame(()=>{queued=false;focus();});}};
+  addEventListener('scroll',queue,{passive:true});addEventListener('resize',queue);queue();
   const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
   clips.forEach(c=>{
-    io.observe(c.st);c.paused=reduce;
+    c.paused=reduce;
     ['loadeddata','loadedmetadata','seeked','play','pause'].forEach(e=>c.v.addEventListener(e,()=>draw(c)));
     const tick=()=>{draw(c);c.v.requestVideoFrameCallback(tick);};
     if(c.v.requestVideoFrameCallback)c.v.requestVideoFrameCallback(tick);
@@ -761,7 +771,7 @@ for(const row of document.querySelectorAll('.fpsrow')){{
   ctl.querySelector('.sf').addEventListener('click',()=>seek(Math.floor(m.currentTime*N+1e-3)+1));
   scrub.addEventListener('input',()=>seek(+scrub.value));
   rate.addEventListener('change',apply);
-  new IntersectionObserver(es=>{{for(const e of es){{visible=e.isIntersecting;apply();}}}},{{threshold:0.25}}).observe(row);
+  addEventListener('mbfocus',e=>{{visible=e.detail===row;apply();}});
 }}
 </script>
 </body>
