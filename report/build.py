@@ -522,9 +522,9 @@ JS = r'''
   clips.forEach(c=>{
     c.paused=reduce;
     ['loadeddata','loadedmetadata','seeked','play','pause'].forEach(e=>c.v.addEventListener(e,()=>draw(c)));
-    const tick=()=>{draw(c);c.v.requestVideoFrameCallback(tick);};
-    if(c.v.requestVideoFrameCallback)c.v.requestVideoFrameCallback(tick);
-    else{const r=()=>{if(!c.v.paused)draw(c);requestAnimationFrame(r);};requestAnimationFrame(r);}
+    // Redraw on every display refresh while playing. requestVideoFrameCallback skips a frame now
+    // and then, which leaves the canvas a frame behind and reads as judder.
+    const r=()=>{if(!c.v.paused)draw(c);requestAnimationFrame(r);};requestAnimationFrame(r);
     c.pp.addEventListener('click',()=>setPaused(c,!c.paused));
     c.ctl.querySelector('.sb').addEventListener('click',()=>step(c,-1));
     c.ctl.querySelector('.sf').addEventListener('click',()=>step(c,1));
