@@ -5,7 +5,8 @@
 //! [`MotionBlur`](bevy::post_process::motion_blur::MotionBlur).
 
 use crate::pipeline::{
-    MotionBlurPipeline, MotionBlurPipelineIds, MotionBlurPreparePipelines, PREPARED_FORMAT,
+    MotionBlurPipeline, MotionBlurPipelineIds, MotionBlurPreparePipelines, HISTORY_FORMAT,
+    PREPARED_FORMAT,
     TILE_DEPTH_FORMAT, TILE_VELOCITY_FORMAT,
 };
 use bevy::{
@@ -191,6 +192,20 @@ pub struct ReconstructionMotionBlur {
     /// objects leave longer streaks, but those streaks get noisier, because the same number of
     /// samples are spread over more pixels.
     pub max_blur: f32,
+    /// Point each pixel's blur along its motion at the rendered instant, rather than along its
+    /// motion over the last frame.
+    ///
+    /// A motion vector is the chord from where a point was a frame ago to where it is now, so it
+    /// points along the motion of half a frame ago, and the blur is centered on the rendered
+    /// instant. The streak of something turning fast, like a propeller, then leans outward ahead
+    /// of it, by half of how far it turns in a frame. With this on, each pixel's motion is kept for
+    /// the next frame, which reads it back to see how fast that point's motion is turning, and
+    /// turns its blur on by half of that.
+    ///
+    /// Off by default: it only shows on things turning by tens of degrees a frame, and keeping the
+    /// motion costs a texture the size of the screen, written and read once per frame. Without
+    /// compute shaders (WebGL2), this has no effect.
+    pub velocity_history: bool,
 }
 
 impl Default for ReconstructionMotionBlur {
@@ -202,6 +217,7 @@ impl Default for ReconstructionMotionBlur {
             camera_translation_blur: 1.0,
             half_resolution: true,
             max_blur: 0.05,
+            velocity_history: false,
         }
     }
 }
@@ -223,6 +239,7 @@ impl ExtractComponent<RenderApp> for ReconstructionMotionBlur {
             camera_translation_blur: item.camera_translation_blur.clamp(0.0, 1.0),
             half_resolution: item.half_resolution as u32,
             max_blur: item.max_blur.max(0.0),
+            velocity_history: item.velocity_history as u32,
             ..Default::default()
         })
     }
@@ -238,7 +255,7 @@ pub struct MotionBlurUniform {
     pub(crate) half_resolution: u32,
     max_blur: f32,
     // WebGL2 requires uniform structs to be a multiple of 16 bytes.
-    _padding_0: f32,
+    pub(crate) velocity_history: u32,
     _padding_1: f32,
 }
 
@@ -254,6 +271,11 @@ impl MotionBlurUniform {
 pub struct MotionBlurTextures {
     /// Full resolution: each pixel's blur velocity and linear depth.
     prepared: CachedTexture,
+    /// Each pixel's motion over the frame and its depth, written this frame (`.0`) and read back
+    /// from the last (`.1`), for [`ReconstructionMotionBlur::velocity_history`]. Only with the
+    /// compute prepare pass, and a single texel when the setting is off, since the compute pass's
+    /// bind group always has them.
+    history: Option<(CachedTexture, CachedTexture)>,
     /// The largest velocity of each tile.
     tile_max: CachedTexture,
     /// The largest velocity that reaches each tile, after scattering tiles along their velocity.
@@ -333,7 +355,10 @@ fn prepare_motion_blur_textures(
     mut texture_cache: ResMut<TextureCache>,
     pipeline: Res<MotionBlurPipeline>,
     views: Query<(Entity, &ViewTarget, &MotionBlurUniform)>,
+    mut flip: bevy::ecs::system::Local<bool>,
 ) {
+    // The two history textures swap roles every frame.
+    *flip = !*flip;
     for (entity, view_target, settings) in &views {
         let size = view_target.main_texture().size();
         let tile_count = Extent3d {
@@ -366,6 +391,20 @@ fn prepare_motion_blur_textures(
                 size,
                 pipeline.prepare_output_usage(),
             ),
+            history: pipeline.compute_prepare.then(|| {
+                let size = if settings.velocity_history != 0 {
+                    size
+                } else {
+                    Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }
+                };
+                let mut history =
+                    |label| texture(label, HISTORY_FORMAT, size, TextureUsages::STORAGE_BINDING);
+                let (a, b) = (
+                    history("motion_blur_history_a"),
+                    history("motion_blur_history_b"),
+                );
+                if *flip { (a, b) } else { (b, a) }
+            }),
             tile_max: texture(
                 "motion_blur_tile_max",
                 TILE_VELOCITY_FORMAT,
@@ -555,6 +594,16 @@ pub fn motion_blur(
             .iter()
             .cloned(),
         );
+        if let Some((write, read)) = &textures.history {
+            prepare_entries.extend(
+                BindGroupEntries::with_indices((
+                    (15, &read.default_view),
+                    (16, &write.default_view),
+                ))
+                .iter()
+                .cloned(),
+            );
+        }
     }
     let prepare_bind_group = render_device.create_bind_group(
         Some("motion_blur_prepare_bind_group"),

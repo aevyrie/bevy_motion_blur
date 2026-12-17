@@ -33,6 +33,9 @@ use super::MotionBlurUniform;
 
 /// The format of the full resolution texture holding each pixel's velocity and linear depth.
 pub(crate) const PREPARED_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+/// Each pixel's motion over the last frame in pixels (xy) and linear depth (z), kept for the next
+/// frame. Rgba, because two-channel formats can't be written as storage on WebGPU.
+pub(crate) const HISTORY_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// The format of the half resolution blur: color, and linear depth in alpha.
 pub(crate) const HALF_RESOLUTION_BLUR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// The format of the tile-resolution velocity textures.
@@ -110,6 +113,14 @@ impl MotionBlurPipeline {
                     texture_storage_2d(TILE_VELOCITY_FORMAT, StorageTextureAccess::WriteOnly),
                 ),
             );
+            // Last frame's motion, read, and this frame's, written for the next.
+            let history = (
+                (15, texture_2d(float)),
+                (
+                    16,
+                    texture_storage_2d(HISTORY_FORMAT, StorageTextureAccess::WriteOnly),
+                ),
+            );
             let entries = match (compute_prepare, camera_blur) {
                 (true, true) => BindGroupLayoutEntries::with_indices(
                     ShaderStages::COMPUTE,
@@ -122,6 +133,8 @@ impl MotionBlurPipeline {
                         previous_view,
                         outputs.0,
                         outputs.1,
+                        history.0,
+                        history.1,
                     ),
                 )
                 .to_vec(),
@@ -129,7 +142,7 @@ impl MotionBlurPipeline {
                     ShaderStages::COMPUTE,
                     (
                         entries.0, entries.1, entries.2, entries.3, entries.4, outputs.0,
-                        outputs.1,
+                        outputs.1, history.0, history.1,
                     ),
                 )
                 .to_vec(),
@@ -294,6 +307,9 @@ pub struct MotionBlurPrepareKey {
     multisampled: bool,
     /// Whether camera motion is blurred by a different amount than object motion.
     camera_blur: bool,
+    /// [`ReconstructionMotionBlur::velocity_history`](crate::ReconstructionMotionBlur::velocity_history),
+    /// only ever set with the compute prepare pass.
+    velocity_history: bool,
 }
 
 impl MotionBlurPrepareKey {
@@ -304,6 +320,9 @@ impl MotionBlurPrepareKey {
         }
         if self.camera_blur {
             shader_defs.push("CAMERA_BLUR".into());
+        }
+        if self.velocity_history {
+            shader_defs.push("VELOCITY_HISTORY".into());
         }
         shader_defs
     }
@@ -469,6 +488,7 @@ pub(crate) fn prepare_motion_blur_pipelines(
         let prepare_key = MotionBlurPrepareKey {
             multisampled: msaa.samples() > 1,
             camera_blur: settings.scales_camera(),
+            velocity_history: settings.velocity_history != 0 && pipeline.compute_prepare,
         };
         let half_resolution = settings.half_resolution != 0;
         let mut specialize = |pass| {

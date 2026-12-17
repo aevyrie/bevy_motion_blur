@@ -151,6 +151,27 @@ def run_eval(d, env, last_file=None, timeout=900):
         p.wait()
 
 
+# Two renders count as the same when no frame's mean difference exceeds this, in 8-bit levels: runs of
+# the same build differ by up to about 1.7, real changes by far more.
+SAME_FRAMES = 2.0
+
+
+def frames_diff(old, new, a, b):
+    """The worst mean absolute difference between two renders' frames a..b, or None when
+    the old render is missing any of them."""
+    worst = 0.0
+    for f in range(a, b + 1):
+        name = f'screenshot-f{f:03d}.png'
+        if not (old / name).exists():
+            return None
+        x = np.asarray(Image.open(old / name).convert('RGB'), dtype=np.int16)
+        y = np.asarray(Image.open(new / name).convert('RGB'), dtype=np.int16)
+        if x.shape != y.shape:
+            return None
+        worst = max(worst, float(np.abs(x - y).mean()))
+    return worst
+
+
 def frames_hash(d, a, b):
     """What a clip's frames a..b hold: the hash of their PNG files."""
     h = hashlib.sha1()
@@ -181,14 +202,26 @@ def stage_render(force):
             key = inputs_hash() + json.dumps(env, sort_keys=True)
             if not force and stamp_ok(d, key):
                 continue
-            shutil.rmtree(d, ignore_errors=True)
+            # Render beside the cached frames, then keep the cached ones if they look the same:
+            # the GPU's output varies a little from run to run, and frames that stay byte for
+            # byte the same let the encode stage skip the clip.
+            tmp = d.with_name(cid + '.next')
+            shutil.rmtree(tmp, ignore_errors=True)
             t0 = time.time()
-            run_eval(d, env, last_file=f'screenshot-f{b:03d}.png')
-            n = len(list(d.glob('screenshot-*.png')))
+            run_eval(tmp, env, last_file=f'screenshot-f{b:03d}.png')
+            n = len(list(tmp.glob('screenshot-*.png')))
             if n != b - a + 1:
-                raise RuntimeError(f'{cfg}/{cid}: {n} of {b - a + 1} frames, see {d}/run.log')
+                raise RuntimeError(f'{cfg}/{cid}: {n} of {b - a + 1} frames, see {tmp}/run.log')
+            diff = frames_diff(d, tmp, a, b)
+            if diff is not None and diff < SAME_FRAMES:
+                shutil.rmtree(tmp)
+                verdict = f'same as cached (worst frame {diff:.3f})'
+            else:
+                shutil.rmtree(d, ignore_errors=True)
+                tmp.rename(d)
+                verdict = 'new' if diff is None else f'changed (worst frame {diff:.3f})'
             write_stamp(d, key)
-            log(f'render {cfg}/{cid}: {n} frames in {time.time() - t0:.0f}s')
+            log(f'render {cfg}/{cid}: {n} frames in {time.time() - t0:.0f}s, {verdict}')
 
 
 def stage_shutter(force):
@@ -410,7 +443,9 @@ CSS = r'''
 :root{color-scheme:dark;--bg:#081a2e;--ink:#e9f3fb;--mute:#9fb6cc;--sky:#8fd3ff;--line:#1d3d5e;--card:#0e2f50}
 *{box-sizing:border-box;min-width:0}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
-header,section{max-width:1100px;margin:0 auto;padding:0 20px}
+header,section,.show{max-width:1280px;margin:0 auto;padding:0 28px}
+section .chart,section details,section .tw,section figure{max-width:1000px}
+@media (max-width:640px){header,section,.show{padding:0 18px}}
 header{padding-top:36px}
 h1{font-weight:300;font-size:clamp(30px,4.5vw,48px);line-height:1.08;margin:0 0 10px}
 h2{font-weight:600;font-size:clamp(22px,2.6vw,28px);margin:64px 0 10px}
@@ -419,7 +454,7 @@ p b{color:var(--ink)}
 .lede{font-size:18px}
 nav{display:flex;gap:18px;padding:10px 0 0;font-size:15px}
 a{color:var(--sky)}
-.show{margin:28px 0 0}
+.show{margin-top:40px}.show.fps{margin-top:24px}
 .chart{margin:18px 0 8px;position:relative}.charthead{margin:28px 0 -6px;font-size:17px;font-weight:600}.chart figcaption{color:var(--mute);font-size:14px;margin-top:4px}
 .legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;color:var(--ink);margin-bottom:6px}
 .legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
@@ -433,15 +468,31 @@ svg.bars .tick.sub{fill:var(--mute);font-size:12px}
 svg.bars .track{stroke:#3a5c7e;stroke-width:2}svg.bars .dot{stroke:var(--bg);stroke-width:2}
 .chart .tip{position:absolute;pointer-events:none;background:#020b16;border:1px solid var(--line);color:var(--ink);font-size:13px;padding:4px 8px;border-radius:6px;white-space:nowrap;transform:translate(-50%,-130%)}
 details.tv summary{cursor:pointer;color:var(--mute);font-size:14px}
-.fpsrow{margin:0 0 22px}.fpsrow .ctl{margin-top:8px}.fpsrow h3{margin:0 0 8px}
+.fpsrow{margin:0 0 22px}.fpsrow .ctl{margin-top:8px;border-radius:10px}.fpsrow h3{margin:0 0 8px}
 .fpsgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
 .fpsgrid figure{margin:0}.fpsgrid video{width:100%;display:block;border-radius:6px;background:#000}
 .fpsgrid figcaption{font-size:13px;color:#9aa6b2;margin-top:4px;text-align:center}
 @media (max-width:760px){.fpsgrid{grid-template-columns:repeat(2,1fr)}}
-.scene{margin:0 0 34px}
-.scene h3{max-width:1600px;margin:0 auto 8px;padding:0 16px;font-size:15px;font-weight:600;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
-.scene h3 span{font-weight:400;color:var(--mute)}
-.stage{position:relative;max-width:1600px;margin:0 auto;aspect-ratio:16/9;overflow:hidden;background:#000;cursor:pointer}
+.scene{margin:0 0 64px}
+.scene .txt .num{display:block;font:600 13px/1 system-ui,sans-serif;letter-spacing:.12em;color:var(--sky);margin-bottom:10px}
+.scene .txt h3{margin:0 0 8px;font-size:22px;font-weight:600;line-height:1.2}
+.scene .txt p{font-size:15px;margin:0}
+.scene.hero .txt{display:grid;grid-template-columns:auto 1fr;column-gap:16px;align-items:baseline;margin-bottom:14px}
+.scene.hero .txt .num{grid-row:span 2;margin:0}
+.scene:not(.hero) .txt{margin-bottom:14px}
+.media{border-radius:12px;overflow:hidden;box-shadow:0 18px 50px rgba(0,0,0,.35);border:1px solid var(--line)}
+@media (min-width:1000px){
+ .scene:not(.hero){display:grid;grid-template-columns:260px minmax(0,1fr);gap:44px;align-items:center}
+ .scene:not(.hero) .txt{margin:0;text-align:right}
+ .scene:not(.hero):nth-child(odd){grid-template-columns:minmax(0,1fr) 260px}
+ .scene:not(.hero):nth-child(odd) .txt{order:2;text-align:left}
+ .scene.hero .media{width:min(100%,max(720px,calc((100svh - 330px) * 16 / 9)));margin:0 auto}
+ .scene.hero .txt{width:min(100%,max(720px,calc((100svh - 330px) * 16 / 9)));margin:0 auto 14px}
+ header{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);column-gap:56px;align-items:start}
+ header h1{grid-row:span 2}
+ header .lede{font-size:16px;margin:6px 0 0}
+}
+.stage{position:relative;aspect-ratio:16/9;overflow:hidden;background:#000;cursor:pointer}
 .stage video{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none}
 .stage .vn{clip-path:inset(0 0 0 var(--cut,50%))}.stage.new .vn{clip-path:none}.stage.old .vn{visibility:hidden}
 .badge{position:absolute;top:14px;padding:6px 16px;border-radius:8px;font:800 clamp(13px,1.6vw,20px)/1.2 system-ui,sans-serif;letter-spacing:.06em;text-transform:uppercase;pointer-events:none;box-shadow:0 2px 10px rgba(0,0,0,.45)}
@@ -467,7 +518,7 @@ ul{color:var(--mute);max-width:72ch;padding-left:20px}
 li{margin:0 0 8px}
 footer{max-width:1100px;margin:60px auto 110px;padding:16px 20px 0;border-top:1px solid var(--line);color:var(--mute);font-size:13px}
 footer{margin-bottom:40px}
-.ctl{max-width:1600px;margin:0 auto;display:flex;align-items:center;gap:4px;padding:6px 8px;background:var(--card);border-bottom-left-radius:10px;border-bottom-right-radius:10px;font:600 13px/1 system-ui,sans-serif}
+.ctl{display:flex;align-items:center;gap:4px;padding:6px 8px;background:var(--card);font:600 13px/1 system-ui,sans-serif}
 .ctl button,.ctl select{font:inherit;min-width:34px;min-height:32px;padding:0 9px;border-radius:999px;border:0;background:transparent;color:var(--ink);cursor:pointer}
 .ctl button:hover,.ctl select:hover{background:rgba(143,211,255,.15)}
 .ctl button[aria-pressed=true]{background:#e9eef3;color:#0b1a29}
@@ -624,10 +675,10 @@ def stage_html(force):
     for scene, frame, box, _ in SHEETS:
         make_sheet(scene, frame, box, media / f'gt_{scene}_{frame}.jpg')
 
-    scenes = '\n'.join(f'''<div class="scene"><h3>{title} <span>{cap}</span></h3>
+    scenes = '\n'.join(f'''<div class="scene{' hero' if i == 0 else ''}"><div class="txt"><span class="num">{i + 1:02d}</span><h3>{title}</h3><p>{cap}</p></div><div class="media">
 <div class="stage split"{f' data-period="{b - a + 1}"' if cid in LOOP_REPEAT else ''} role="img" aria-label="{title}: old filter on the left, new on the right; Split, Old and New below change the view"><video class="vo" src="media/{cid}_old.mp4" poster="media/{cid}_old.jpg" muted loop playsinline preload="auto"></video><video class="vn" src="media/{cid}_new.mp4" poster="media/{cid}_new.jpg" muted loop playsinline preload="auto"></video><i class="divider"></i><span class="badge bo">Old</span><span class="badge bn">New</span></div>
-<div class="ctl" role="group" aria-label="{title} playback"><button type="button" class="pp" aria-label="Pause">❚❚</button><button type="button" class="sb" aria-label="Back one frame">⏮</button><button type="button" class="sf" aria-label="Forward one frame">⏭</button><input type="range" class="scrub" min="0" max="0" step="1" value="0" aria-label="Frame"><span class="fr">0/0</span><select class="rate" aria-label="Speed"><option value="0.125">⅛×</option><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option></select><i class="sep"></i><span class="ab" role="group" aria-label="Filter shown"><button type="button" data-show="split" aria-pressed="true">Split</button><button type="button" data-show="old" aria-pressed="false">Old</button><button type="button" data-show="new" aria-pressed="false">New</button></span></div></div>'''
-                       for cid, _, a, b, title, cap in SHOWCASE)
+<div class="ctl" role="group" aria-label="{title} playback"><button type="button" class="pp" aria-label="Pause">❚❚</button><button type="button" class="sb" aria-label="Back one frame">⏮</button><button type="button" class="sf" aria-label="Forward one frame">⏭</button><input type="range" class="scrub" min="0" max="0" step="1" value="0" aria-label="Frame"><span class="fr">0/0</span><select class="rate" aria-label="Speed"><option value="0.125">⅛×</option><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option></select><i class="sep"></i><span class="ab" role="group" aria-label="Filter shown"><button type="button" data-show="split" aria-pressed="true">Split</button><button type="button" data-show="old" aria-pressed="false">Old</button><button type="button" data-show="new" aria-pressed="false">New</button></span></div></div></div>'''
+                       for i, (cid, _, a, b, title, cap) in enumerate(SHOWCASE))
     shutter_clips = '\n'.join(
         f'<div class="fpsrow" data-rate="{rate}"><h3>{name}</h3><div class="fpsgrid">'
         + ''.join(f'<figure><video src="media/{cid}.mp4" poster="media/{cid}.jpg" muted playsinline preload="auto"></video><figcaption>{label}</figcaption></figure>'

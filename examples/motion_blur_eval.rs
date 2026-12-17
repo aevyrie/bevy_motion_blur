@@ -545,6 +545,7 @@ fn setup_camera(
             // environment, so it starts at the plugin's default.
             motion_blur.half_resolution =
                 std::env::var("MB_HALFRES").is_ok() || cfg!(target_arch = "wasm32");
+            motion_blur.velocity_history = std::env::var("MB_HISTORY").is_ok();
             camera.insert(motion_blur);
         }
     }
@@ -2673,13 +2674,14 @@ fn animate_reel(
 enum Graphic {
     /// Spins about its center at this many radians per second.
     Spin(Vec3, f32),
-    /// A bar sliding across the screen, wrapping around: start x, y, speed.
-    Slide(f32, f32, f32),
+    /// A bar sliding across the screen, wrapping around: start x, y, mean speed, and how many
+    /// times it comes to rest per MOTION_LOOP.
+    Slide(f32, f32, f32, f32),
     /// A ball bouncing across the screen, offset in time.
     Bounce(f32),
     /// One of a ring of dots rotating around a center: center, radius, angle, speed.
     Orbit(Vec3, f32, f32, f32),
-    /// A square that grows in and turns, on a loop.
+    /// A square that grows in, turns and shrinks away, on a loop.
     Sting(Vec3),
 }
 
@@ -2728,10 +2730,10 @@ fn spawn_motion_graphics(
         MeshMaterial3d(ink.clone()),
         Transform::from_translation(hub + Vec3::Z * 0.1),
     ));
-    // Bars sliding across, at different speeds.
+    // Bars sliding across, at different speeds, each stopping and starting again.
     let bar = meshes.add(Rectangle::new(3.0, 0.35));
     // Each bar crosses its 24-unit span a whole number of times in MOTION_LOOP.
-    for (k, (y, speed, color)) in [(-2.6, 18.0, &teal), (-3.2, -24.0, &coral), (-3.8, 30.0, &violet)]
+    for (k, (y, speed, color)) in [(-2.6, 12.0, &teal), (-3.2, -18.0, &coral), (-3.8, 24.0, &violet)]
         .into_iter()
         .enumerate()
     {
@@ -2739,7 +2741,7 @@ fn spawn_motion_graphics(
             Mesh3d(bar.clone()),
             MeshMaterial3d(color.clone()),
             Transform::from_xyz(0.0, y, 0.05 * k as f32),
-            Graphic::Slide(k as f32 * 4.0, y, speed),
+            Graphic::Slide(k as f32 * 4.0, y, speed, k as f32 + 2.0),
         ));
     }
     // A bouncing ball.
@@ -2764,10 +2766,10 @@ fn spawn_motion_graphics(
     }
     // A logo sting.
     commands.spawn((
-        Mesh3d(meshes.add(Rectangle::new(1.4, 1.4))),
+        Mesh3d(meshes.add(Rectangle::new(2.4, 2.4))),
         MeshMaterial3d(violet.clone()),
         Transform::default(),
-        Graphic::Sting(Vec3::new(-5.0, 2.9, 0.2)),
+        Graphic::Sting(Vec3::new(-5.0, 2.3, 0.2)),
     ));
 }
 
@@ -2783,38 +2785,50 @@ fn animate_motion_graphics(clock: Res<Clock>, mut shapes: Query<(&Graphic, &mut 
                 // Blades are capsules along y; push each out from the hub along its own axis.
                 // Spins up from rest to PEAK and back down twice per MOTION_LOOP: the speed goes
                 // as sin² of the phase, so the blur grows from nothing and shrinks again. That
-                // turns it PEAK · MOTION_LOOP / 2 per loop, 24 thirds of a turn, so it ends where
-                // it began.
-                const PEAK: f32 = 8.0 * PI;
+                // turns it PEAK · MOTION_LOOP / 2 per loop, 12 thirds of a turn, so it ends where
+                // it began. At its peak it turns 12° a frame at 60 fps.
+                const PEAK: f32 = 4.0 * PI;
                 let w = 4.0 * PI / MOTION_LOOP;
                 let a = angle + PEAK * (t / 2.0 - ops::sin(w * t) / (2.0 * w));
                 let rotation = Quat::from_rotation_z(a);
                 Transform::from_translation(hub + rotation * Vec3::Y * 0.95).with_rotation(rotation)
             }
-            Graphic::Slide(start, y, speed) => {
-                let x = (start + speed * t + 12.0).rem_euclid(24.0) - 12.0;
+            Graphic::Slide(start, y, speed, stops) => {
+                // The speed goes as sin² of the phase, from rest up to twice the mean and back,
+                // `stops` times per MOTION_LOOP; the distance per loop is the same as at a
+                // constant mean speed, so it still ends where it began.
+                let w = TAU * stops / MOTION_LOOP;
+                let travel = speed * (t - ops::sin(w * t) / w);
+                let x = (start + travel + 12.0).rem_euclid(24.0) - 12.0;
                 Transform::from_xyz(x, y, transform.translation.z)
             }
             Graphic::Bounce(offset) => {
-                // Bounces off the edges of the frame, 16 by 9 units, as a ball of radius 0.45:
-                // two round trips across and three up and down per MOTION_LOOP, so it ends
-                // where it began.
-                let tri = |trips: f32, half: f32| {
-                    let u = ((t + offset) * trips / MOTION_LOOP).rem_euclid(1.0);
-                    half * (2.0 * (2.0 * u - 1.0).abs() - 1.0)
-                };
-                Transform::from_xyz(tri(2.0, 8.0 - 0.45), tri(3.0, 4.5 - 0.45), 0.3)
+                // Bounces off the walls of the frame, 16 by 9 units, as a ball of radius 0.45,
+                // and under gravity off its floor: two round trips across and four bounces per
+                // MOTION_LOOP, so it ends where it began. Each bounce rises 7 units, slowing to
+                // rest at the top and leaving the floor at 28 units a second.
+                let u = ((t + offset) * 2.0 / MOTION_LOOP).rem_euclid(1.0);
+                let x = (8.0 - 0.45) * (2.0 * (2.0 * u - 1.0).abs() - 1.0);
+                let hop = ((t + offset) * 4.0 / MOTION_LOOP).rem_euclid(1.0);
+                let y = -4.5 + 0.45 + 7.0 * 4.0 * hop * (1.0 - hop);
+                Transform::from_xyz(x, y, 0.3)
             }
             Graphic::Orbit(center, radius, angle, speed) => {
                 let a = angle + speed * t;
                 Transform::from_translation(center + radius * Vec3::new(ops::cos(a), ops::sin(a), 0.0))
             }
             Graphic::Sting(at) => {
-                let u = t.rem_euclid(MOTION_LOOP / 4.0) / (MOTION_LOOP / 4.0);
-                let grow = (u * 4.0).min(1.0);
-                let scale = grow * (2.0 - grow);
+                // Twice per MOTION_LOOP: eases in from nothing over a quarter of the cycle,
+                // holds, and eases back out, turning half a turn as it goes. It is gone at the
+                // seam, so the turn needn't come back round.
+                let u = t.rem_euclid(MOTION_LOOP / 2.0) / (MOTION_LOOP / 2.0);
+                let ease = |x: f32| {
+                    let x = x.clamp(0.0, 1.0);
+                    x * x * (3.0 - 2.0 * x)
+                };
+                let scale = ease(u * 4.0).min(ease((1.0 - u) * 4.0));
                 Transform::from_translation(at)
-                    .with_rotation(Quat::from_rotation_z(u * TAU * 1.5))
+                    .with_rotation(Quat::from_rotation_z(PI * ease(u)))
                     .with_scale(Vec3::splat(scale.max(0.01)))
             }
         };

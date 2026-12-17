@@ -72,7 +72,7 @@ struct MotionBlur {
     half_resolution: u32,
     // The largest blur radius, as a fraction of the screen width.
     max_blur: f32,
-    _padding_0: f32,
+    velocity_history: u32,
     _padding_1: f32,
 }
 
@@ -108,6 +108,10 @@ struct PreviousViewUniforms {
 @group(0) @binding(9) var blue_noise: texture_2d_array<f32>;
 @if(COMPUTE_PREPARE)
 @group(0) @binding(10) var prepared_output: texture_storage_2d<rgba16float, write>;
+@if(VELOCITY_HISTORY)
+@group(0) @binding(15) var history: texture_2d<f32>;
+@if(VELOCITY_HISTORY)
+@group(0) @binding(16) var history_output: texture_storage_2d<rgba16float, write>;
 @if(COMPUTE_PREPARE)
 @group(0) @binding(11) var tile_max_output: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(12) var half_resolution_blur: texture_2d<f32>;
@@ -201,21 +205,54 @@ fn prepare_pixel(coords: vec2<i32>, screen_size: vec2<f32>) -> vec4<f32> {
         motion_vector *= min(length(kept) / max(screen_length, 1e-12), 1.0);
     }
 
-    // Motion vectors are the UV-space distance traveled during an entire frame. The shutter angle
-    // is the fraction of the frame that the shutter is open, and the blur radius is half of that.
-    // Clamped first so that an infinite motion vector (an object whose previous position projects
-    // through the camera plane) stays finite: scaling it down by its length would give 0 * inf.
-    var velocity = clamp(
-        motion_vector * screen_size * (0.5 * settings.shutter_angle),
-        vec2(-1e6),
-        vec2(1e6),
-    );
+    // Motion vectors are the UV-space distance traveled during an entire frame. Clamped so that an
+    // infinite motion vector (an object whose previous position projects through the camera
+    // plane) stays finite: scaling it down by its length would give 0 * inf.
+    var motion = clamp(motion_vector * screen_size, vec2(-1e6), vec2(1e6));
+    let linear_depth = to_linear_depth(ndc_depth);
+    @if(VELOCITY_HISTORY) {
+        textureStore(history_output, coords, vec4(motion, linear_depth, 0.0));
+        motion = centered_motion(coords, motion, linear_depth);
+    }
+    // The shutter angle is the fraction of the frame that the shutter is open, and the blur radius
+    // is half of that.
+    var velocity = motion * (0.5 * settings.shutter_angle);
     let len = length(velocity);
     let max_len = settings.max_blur * screen_size.x;
     if len > max_len {
         velocity *= max_len / len;
     }
-    return vec4(velocity, to_linear_depth(ndc_depth), 0.0);
+    return vec4(velocity, linear_depth, 0.0);
+}
+
+/// The direction of the motion at the rendered instant, from the motion over the frame that ended
+/// there. A motion vector is the chord from where a point was a frame ago to where it is now, so
+/// it points along the motion of half a frame ago: blurred about the rendered position, the
+/// streak of a turning object leans outward ahead of it. The chord before it, read back from where
+/// the point was a frame ago, says how fast the motion is turning, and turning the chord on by
+/// half of that turn points it along the motion now. Only the direction changes: correcting the
+/// length from the same two chords made the blur of spinning objects worse.
+@if(VELOCITY_HISTORY)
+fn centered_motion(coords: vec2<i32>, motion: vec2<f32>, linear_depth: f32) -> vec2<f32> {
+    // Where the point was a frame ago.
+    let source = vec2<i32>(floor(vec2<f32>(coords) + 0.5 - motion));
+    let size = vec2<i32>(textureDimensions(history));
+    if any(source < vec2(0)) || any(source >= size) {
+        return motion;
+    }
+    let last = textureLoad(history, source, 0);
+    // Only from the same surface: not where this point was hidden, or the history is unset. And
+    // only for motion long enough to have a direction.
+    if abs(last.z - linear_depth) > 0.02 * linear_depth
+        || dot(motion, motion) < 0.25 || dot(last.xy, last.xy) < 0.25 {
+        return motion;
+    }
+    // Half the turn, at most 15 degrees, so that a bad match can't do much.
+    let turn = atan2(last.x * motion.y - last.y * motion.x, dot(last.xy, motion));
+    let half = clamp(0.5 * turn, -0.26, 0.26);
+    let c = cos(half);
+    let s = sin(half);
+    return vec2(c * motion.x - s * motion.y, s * motion.x + c * motion.y);
 }
 
 // -------------------------------------------------------------------------------------------------
