@@ -40,7 +40,7 @@ CLIP_FPS = 60
 CLIP_ENV = {'MB_TIMESCALE': '1.0', 'MB_SHUTTER': '1.0', 'MB_MSAA': '1', 'MB_SPARSE': '1'}
 SHOWCASE = [
     # (id, eval scene, first frame, last frame, title, caption)
-    ('motion', 'motion', 1, 150, 'Motion graphics', 'Flat 2D shapes under an orthographic camera: a propeller, sliding bars, a bouncing ball, a turning ring of dots and a logo sting.'),
+    ('motion', 'motion', 1, 240, 'Motion graphics', 'Flat 2D shapes under an orthographic camera: a propeller, sliding bars, a bouncing ball, a turning ring of dots and a logo sting.'),
     ('tracers', 'tracers', 50, 130, 'Tracers', 'Coloured rounds crossing the sky past a static camera.'),
     ('run', 'run', 20, 100, 'Runner, close up', 'A runner passing just in front of the camera.'),
     ('turn', 'car_turn', 32, 92, 'Car turn', 'A race car cornering at 30 m/s past a static camera.'),
@@ -55,6 +55,10 @@ SHOWCASE = [
 # (`r.MotionBlur.TargetFPS` = 30), which at 120 fps is a 720 degree shutter. Scene time runs at
 # 60 eval frames per second times MB_TIMESCALE, so a 120 fps clip uses half the time scale. Each
 # clip is centered on the middle of its showcase clip, and spans about a second.
+# Clips whose scene repeats exactly over the clip are stored this many times over, so the
+# browser's restart at the end of the file, which holds a frame for a moment, comes less often.
+LOOP_REPEAT = {'motion': 3}
+
 SHUTTER = [
     # (id, eval scene, fps, time scale, shutter, first frame, last frame, label). Every clip is
     # one second long, so a row's clips loop together.
@@ -315,34 +319,33 @@ def machine_name():
 
 
 def stage_encode(force):
-    """One video per scene, old stacked over new, so the page can flip between them on the same
-    frame by showing one half or the other."""
+    """Two videos per scene, old and new, which the page plays together: the browser presents
+    every frame itself, so playback holds the display rate."""
     media = OUT / 'media'
     media.mkdir(parents=True, exist_ok=True)
     W, H = 1600, 900
     for cid, _, a, b, *_ in SHOWCASE:
-        out = media / f'{cid}.mp4'
-        key = file_hash(CACHE / 'frames' / 'old' / cid / '.stamp') + file_hash(CACHE / 'frames' / 'new' / cid / '.stamp') + f'{W}x{H}crf22'
-        stamp = CACHE / 'encode' / f'{cid}.stamp'
-        if not force and out.exists() and stamp.exists() and stamp.read_text() == key:
-            continue
-        tmp = CACHE / 'encode' / cid
-        shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True)
-        for i, f in enumerate(range(a, b + 1)):
-            st = Image.new('RGB', (W, 2 * H))
-            for j, cfg in enumerate(('old', 'new')):
-                im = Image.open(CACHE / 'frames' / cfg / cid / f'screenshot-f{f:03d}.png').convert('RGB')
-                st.paste(im.resize((W, H), Image.LANCZOS), (0, j * H))
-            st.save(tmp / f'{i:04d}.png')
-            if i == (b - a) // 2:
-                st.save(media / f'{cid}.jpg', quality=82)
-        subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-framerate', str(CLIP_FPS), '-i', str(tmp / '%04d.png'),
-                        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '22', '-preset', 'slow',
-                        '-movflags', '+faststart', '-an', str(out)], check=True)
-        shutil.rmtree(tmp)
-        stamp.write_text(key)
-        log(f'encode {cid}: {out.stat().st_size // 1024} KiB')
+        for cfg in ('old', 'new'):
+            out = media / f'{cid}_{cfg}.mp4'
+            key = file_hash(CACHE / 'frames' / cfg / cid / '.stamp') + f'{W}x{H}crf22x{LOOP_REPEAT.get(cid, 1)}'
+            stamp = CACHE / 'encode' / f'{cid}_{cfg}.stamp'
+            if not force and out.exists() and stamp.exists() and stamp.read_text() == key:
+                continue
+            tmp = CACHE / 'encode' / f'{cid}_{cfg}'
+            shutil.rmtree(tmp, ignore_errors=True)
+            tmp.mkdir(parents=True)
+            for i, f in enumerate(range(a, b + 1)):
+                im = Image.open(CACHE / 'frames' / cfg / cid / f'screenshot-f{f:03d}.png').convert('RGB').resize((W, H), Image.LANCZOS)
+                for k in range(LOOP_REPEAT.get(cid, 1)):
+                    im.save(tmp / f'{k * (b - a + 1) + i:04d}.png')
+                if i == 0:
+                    im.save(media / f'{cid}_{cfg}.jpg', quality=82)
+            subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-framerate', str(CLIP_FPS), '-i', str(tmp / '%04d.png'),
+                            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '22', '-preset', 'slow',
+                            '-movflags', '+faststart', '-an', str(out)], check=True)
+            shutil.rmtree(tmp)
+            stamp.write_text(key)
+            log(f'encode {cid}_{cfg}: {out.stat().st_size // 1024} KiB')
 
 
 # ---------------------------------------------------------------------------------------------
@@ -429,8 +432,8 @@ details.tv summary{cursor:pointer;color:var(--mute);font-size:14px}
 .scene h3{max-width:1600px;margin:0 auto 8px;padding:0 16px;font-size:15px;font-weight:600;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
 .scene h3 span{font-weight:400;color:var(--mute)}
 .stage{position:relative;max-width:1600px;margin:0 auto;aspect-ratio:16/9;overflow:hidden;background:#000;cursor:pointer}
-.stage video{position:absolute;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none}
-.stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.stage video{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none}
+.stage .vn{clip-path:inset(0 0 0 var(--cut,50%))}.stage.new .vn{clip-path:none}.stage.old .vn{visibility:hidden}
 .badge{position:absolute;top:14px;padding:6px 16px;border-radius:8px;font:800 clamp(13px,1.6vw,20px)/1.2 system-ui,sans-serif;letter-spacing:.06em;text-transform:uppercase;pointer-events:none;box-shadow:0 2px 10px rgba(0,0,0,.45)}
 .badge.bt{left:14px;background:rgba(20,22,26,.82);color:#e9eef3;text-transform:none;letter-spacing:0}
 .badge.bo{left:14px;background:rgba(20,22,26,.82);color:#d8dde3}.badge.bn{right:14px;background:#ffa31a;color:#1a1000}
@@ -470,43 +473,38 @@ footer{margin-bottom:40px}
 
 JS = r'''
 {
-  // Each clip holds the old filter above the new one; a canvas shows either half, or old left of
-  // the divider and new right of it, from the same decoded frame.
+  // Each clip is two videos, old under new, played together; the new one is cut off at the divider.
+  // The browser presents their frames itself, so nothing runs per frame but a check that the two
+  // are still on the same frame.
   const clips=[...document.querySelectorAll('.scene')].filter(sc=>sc.querySelector('.stage')).map(sc=>{
     const st=sc.querySelector('.stage'),ctl=sc.querySelector('.ctl');
-    const c={st,ctl,v:st.querySelector('video'),cv:st.querySelector('canvas'),dv:st.querySelector('.divider'),
+    return {st,ctl,v:st.querySelector('.vo'),f:st.querySelector('.vn'),dv:st.querySelector('.divider'),
       pp:ctl.querySelector('.pp'),scrub:ctl.querySelector('.scrub'),fr:ctl.querySelector('.fr'),rate:ctl.querySelector('.rate'),
-      ab:[...ctl.querySelectorAll('[data-show]')],x:0.5,show:'split',paused:false,visible:false,img:new Image(),
-      fps:+st.dataset.fps||60,single:st.classList.contains('single')};
-    c.ctx=c.cv.getContext('2d');c.img.src=st.dataset.poster;c.img.onload=()=>draw(c);return c;});
-  const frames=c=>Math.round((c.v.duration||0)*c.fps);
-  const frameOf=c=>Math.floor(c.v.currentTime*c.fps+1e-3);
-  // While a seek is under way the video has no frame to give, so the canvas keeps the last one it
-  // drew; the poster stands in only until the first frame has been decoded.
-  function draw(c){
-    const n=frames(c);if(n>0){const f=Math.min(frameOf(c),n-1);c.scrub.max=n-1;c.scrub.value=f;c.fr.textContent=(f+1)+'/'+n;}
-    let src=null;
-    if(c.v.readyState>=2&&!c.v.seeking){src=c.v;c.drawn=true;}
-    else if(!c.drawn&&c.img.complete&&c.img.naturalWidth)src=c.img;
-    if(!src)return;
-    const W=c.cv.width,H=c.cv.height,sw=src.videoWidth||src.naturalWidth,ctx=c.ctx;
-    if(c.single){ctx.drawImage(src,0,0,W,H);return;}
-    const sh=(src.videoHeight||src.naturalHeight)/2;
-    if(c.show!=='split'){ctx.drawImage(src,0,c.show==='new'?sh:0,sw,sh,0,0,W,H);return;}
-    const cut=Math.round(c.x*sw),dx=cut*W/sw;
-    if(cut>0)ctx.drawImage(src,0,0,cut,sh,0,0,dx,H);
-    if(cut<sw)ctx.drawImage(src,cut,sh,sw-cut,sh,dx,0,W-dx,H);
-    c.dv.style.left=(c.x*100)+'%';}
-  const apply=c=>{const r=+c.rate.value;c.v.defaultPlaybackRate=r;c.v.playbackRate=r;
-    if(!c.paused&&c.visible)c.v.play().catch(()=>{});else c.v.pause();
+      ab:[...ctl.querySelectorAll('[data-show]')],x:0.5,show:'split',paused:false,visible:false,fps:+st.dataset.fps||60,period:+st.dataset.period||0};});
+  const both=c=>[c.v,c.f];
+  // A clip stored several times over counts frames within one period.
+  const frames=c=>c.period||Math.round((c.v.duration||0)*c.fps);
+  const frameOf=c=>{const f=Math.floor(c.v.currentTime*c.fps+1e-3);return c.period?f%c.period:f;};
+  const ui=c=>{const n=frames(c);if(n>0){const f=Math.min(frameOf(c),n-1);c.scrub.max=n-1;c.scrub.value=f;c.fr.textContent=(f+1)+'/'+n;}};
+  const place=c=>{c.st.style.setProperty('--cut',(c.x*100)+'%');c.dv.style.left=(c.x*100)+'%';};
+  const apply=c=>{const r=+c.rate.value;both(c).forEach(v=>{v.defaultPlaybackRate=r;v.playbackRate=r;});
+    if(!c.paused&&c.visible){c.f.currentTime=c.v.currentTime;both(c).forEach(v=>v.play().catch(()=>{}));}
+    else{both(c).forEach(v=>v.pause());c.f.currentTime=c.v.currentTime;}
     c.pp.textContent=c.paused?'▶':'❚❚';c.pp.setAttribute('aria-label',c.paused?'Play':'Pause');};
   const setPaused=(c,p)=>{c.paused=p;apply(c);};
-  const seek=(c,f)=>{const n=frames(c);if(!(n>0))return;f=((f%n)+n)%n;c.v.currentTime=(f+0.5)/c.fps;draw(c);};
+  const seek=(c,f)=>{const n=frames(c);if(!(n>0))return;f=((f%n)+n)%n;both(c).forEach(v=>v.currentTime=(f+0.5)/c.fps);ui(c);};
   // Steps by one frame, landing mid-frame so the browser shows exactly that frame.
   const step=(c,d)=>{setPaused(c,true);seek(c,frameOf(c)+d);};
-  const setShow=(c,s)=>{if(c.single)return;c.show=s;c.st.classList.remove('split','old','new');c.st.classList.add(s);
-    c.ab.forEach(b=>b.setAttribute('aria-pressed',b.dataset.show===s));draw(c);};
+  const setShow=(c,s)=>{c.show=s;c.st.classList.remove('split','old','new');c.st.classList.add(s);
+    c.ab.forEach(b=>b.setAttribute('aria-pressed',b.dataset.show===s));};
   const flip=c=>setShow(c,c.show==='old'?'new':'old');
+  // Keeps the new video on the old one's frame, across a loop too. A small drift is taken up by
+  // running the new one a few percent fast or slow, which shows no jump; only one of more than
+  // three frames moves it back in line at once.
+  const sync=c=>{const r=+c.rate.value;if(c.v.paused||c.f.seeking||c.v.seeking){c.f.playbackRate=r;return;}
+    const D=c.v.duration;if(!D)return;let d=c.f.currentTime-c.v.currentTime;d-=D*Math.round(d/D);
+    if(Math.abs(d)>3/c.fps){c.f.currentTime=c.v.currentTime;c.f.playbackRate=r;return;}
+    c.f.playbackRate=Math.abs(d)<0.25/c.fps?r:r*(1-Math.max(-0.1,Math.min(0.1,d*4)));};
   // Only one player runs at a time: the clip or frame-rate row nearest the middle of the window.
   // Several high-resolution 60 fps videos decoding at once stutter; the rest hold their frame.
   let focused;
@@ -520,19 +518,19 @@ JS = r'''
   addEventListener('scroll',queue,{passive:true});addEventListener('resize',queue);queue();
   const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
   clips.forEach(c=>{
-    c.paused=reduce;
-    ['loadeddata','loadedmetadata','seeked','play','pause'].forEach(e=>c.v.addEventListener(e,()=>draw(c)));
-    // Redraw on every display refresh while playing. requestVideoFrameCallback skips a frame now
-    // and then, which leaves the canvas a frame behind and reads as judder.
-    const r=()=>{if(!c.v.paused)draw(c);requestAnimationFrame(r);};requestAnimationFrame(r);
+    c.paused=reduce;place(c);
+    ['loadedmetadata','seeked'].forEach(e=>c.v.addEventListener(e,()=>ui(c)));
+    c.v.addEventListener('timeupdate',()=>{ui(c);sync(c);});
+    const tick=()=>{ui(c);sync(c);c.v.requestVideoFrameCallback(tick);};
+    if(c.v.requestVideoFrameCallback)c.v.requestVideoFrameCallback(tick);else setInterval(()=>sync(c),250);
     c.pp.addEventListener('click',()=>setPaused(c,!c.paused));
     c.ctl.querySelector('.sb').addEventListener('click',()=>step(c,-1));
     c.ctl.querySelector('.sf').addEventListener('click',()=>step(c,1));
     c.scrub.addEventListener('input',()=>{setPaused(c,true);seek(c,+c.scrub.value);});
     c.rate.addEventListener('change',()=>apply(c));
     c.ab.forEach(b=>b.addEventListener('click',()=>setShow(c,b.dataset.show)));
-    let drag=false;const at=e=>{const r=c.st.getBoundingClientRect();c.x=Math.min(1,Math.max(0,(e.clientX-r.left)/r.width));draw(c);};
-    c.st.addEventListener('pointerdown',e=>{if(c.single)return;if(c.show!=='split'){flip(c);return;}drag=true;c.st.setPointerCapture(e.pointerId);at(e);});
+    let drag=false;const at=e=>{const r=c.st.getBoundingClientRect();c.x=Math.min(1,Math.max(0,(e.clientX-r.left)/r.width));place(c);};
+    c.st.addEventListener('pointerdown',e=>{if(c.show!=='split'){flip(c);return;}drag=true;c.st.setPointerCapture(e.pointerId);at(e);});
     c.st.addEventListener('pointermove',e=>{if(drag)at(e);});
     ['pointerup','pointercancel'].forEach(t=>c.st.addEventListener(t,()=>drag=false));
   });
@@ -617,9 +615,9 @@ def stage_html(force):
         make_sheet(scene, frame, box, media / f'gt_{scene}_{frame}.jpg')
 
     scenes = '\n'.join(f'''<div class="scene"><h3>{title} <span>{cap}</span></h3>
-<div class="stage split" data-poster="media/{cid}.jpg"><video src="media/{cid}.mp4" muted loop playsinline preload="auto"></video><canvas width="1600" height="900" role="img" aria-label="{title}: old filter on the left, new on the right; Split, Old and New below change the view"></canvas><i class="divider"></i><span class="badge bo">Old</span><span class="badge bn">New</span></div>
+<div class="stage split"{f' data-period="{b - a + 1}"' if cid in LOOP_REPEAT else ''} role="img" aria-label="{title}: old filter on the left, new on the right; Split, Old and New below change the view"><video class="vo" src="media/{cid}_old.mp4" poster="media/{cid}_old.jpg" muted loop playsinline preload="auto"></video><video class="vn" src="media/{cid}_new.mp4" poster="media/{cid}_new.jpg" muted loop playsinline preload="auto"></video><i class="divider"></i><span class="badge bo">Old</span><span class="badge bn">New</span></div>
 <div class="ctl" role="group" aria-label="{title} playback"><button type="button" class="pp" aria-label="Pause">❚❚</button><button type="button" class="sb" aria-label="Back one frame">⏮</button><button type="button" class="sf" aria-label="Forward one frame">⏭</button><input type="range" class="scrub" min="0" max="0" step="1" value="0" aria-label="Frame"><span class="fr">0/0</span><select class="rate" aria-label="Speed"><option value="0.125">⅛×</option><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option></select><i class="sep"></i><span class="ab" role="group" aria-label="Filter shown"><button type="button" data-show="split" aria-pressed="true">Split</button><button type="button" data-show="old" aria-pressed="false">Old</button><button type="button" data-show="new" aria-pressed="false">New</button></span></div></div>'''
-                       for cid, _, _, _, title, cap in SHOWCASE)
+                       for cid, _, a, b, title, cap in SHOWCASE)
     shutter_clips = '\n'.join(
         f'<div class="fpsrow" data-rate="{rate}"><h3>{name}</h3><div class="fpsgrid">'
         + ''.join(f'<figure><video src="media/{cid}.mp4" poster="media/{cid}.jpg" muted playsinline preload="auto"></video><figcaption>{label}</figcaption></figure>'

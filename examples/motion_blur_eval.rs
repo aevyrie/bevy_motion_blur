@@ -2730,7 +2730,8 @@ fn spawn_motion_graphics(
     ));
     // Bars sliding across, at different speeds.
     let bar = meshes.add(Rectangle::new(3.0, 0.35));
-    for (k, (y, speed, color)) in [(-2.6, 9.0, &teal), (-3.2, -14.0, &coral), (-3.8, 20.0, &violet)]
+    // Each bar crosses its 24-unit span a whole number of times in MOTION_LOOP.
+    for (k, (y, speed, color)) in [(-2.6, 12.0, &teal), (-3.2, -18.0, &coral), (-3.8, 24.0, &violet)]
         .into_iter()
         .enumerate()
     {
@@ -2756,7 +2757,9 @@ fn spawn_motion_graphics(
             Mesh3d(dot.clone()),
             MeshMaterial3d(if k % 3 == 0 { amber.clone() } else { teal.clone() }),
             Transform::default(),
-            Graphic::Orbit(ring, 1.6, k as f32 * TAU / 12.0, -4.0),
+            // Turns by a whole number of quarter turns (the colour pattern repeats every quarter)
+            // in MOTION_LOOP.
+            Graphic::Orbit(ring, 1.6, k as f32 * TAU / 12.0, -10.0 * PI / 8.0),
         ));
     }
     // A logo sting.
@@ -2768,13 +2771,18 @@ fn spawn_motion_graphics(
     ));
 }
 
+/// Everything in the `motion` scene repeats after this many seconds, so a clip this long loops
+/// without a seam.
+const MOTION_LOOP: f32 = 4.0;
+
 fn animate_motion_graphics(clock: Res<Clock>, mut shapes: Query<(&Graphic, &mut Transform)>) {
     let t = clock.t();
     for (graphic, mut transform) in &mut shapes {
         *transform = match *graphic {
             Graphic::Spin(hub, angle) => {
                 // Blades are capsules along y; push each out from the hub along its own axis.
-                let a = angle + 9.0 * t;
+                // A third of a turn brings the blades back; 17 of them per MOTION_LOOP.
+                let a = angle + 17.0 * (TAU / 3.0) / MOTION_LOOP * t;
                 let rotation = Quat::from_rotation_z(a);
                 Transform::from_translation(hub + rotation * Vec3::Y * 0.95).with_rotation(rotation)
             }
@@ -2794,7 +2802,7 @@ fn animate_motion_graphics(clock: Res<Clock>, mut shapes: Query<(&Graphic, &mut 
                 Transform::from_translation(center + radius * Vec3::new(ops::cos(a), ops::sin(a), 0.0))
             }
             Graphic::Sting(at) => {
-                let u = t.rem_euclid(2.5) / 2.5;
+                let u = t.rem_euclid(MOTION_LOOP / 2.0) / (MOTION_LOOP / 2.0);
                 let grow = (u * 4.0).min(1.0);
                 let scale = grow * (2.0 - grow);
                 Transform::from_translation(at)
