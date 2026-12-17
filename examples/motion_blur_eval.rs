@@ -2731,7 +2731,7 @@ fn spawn_motion_graphics(
     // Bars sliding across, at different speeds.
     let bar = meshes.add(Rectangle::new(3.0, 0.35));
     // Each bar crosses its 24-unit span a whole number of times in MOTION_LOOP.
-    for (k, (y, speed, color)) in [(-2.6, 12.0, &teal), (-3.2, -18.0, &coral), (-3.8, 24.0, &violet)]
+    for (k, (y, speed, color)) in [(-2.6, 18.0, &teal), (-3.2, -24.0, &coral), (-3.8, 30.0, &violet)]
         .into_iter()
         .enumerate()
     {
@@ -2759,7 +2759,7 @@ fn spawn_motion_graphics(
             Transform::default(),
             // Turns by a whole number of quarter turns (the colour pattern repeats every quarter)
             // in MOTION_LOOP.
-            Graphic::Orbit(ring, 1.6, k as f32 * TAU / 12.0, -10.0 * PI / 8.0),
+            Graphic::Orbit(ring, 1.6, k as f32 * TAU / 12.0, -15.0 * PI / 8.0),
         ));
     }
     // A logo sting.
@@ -2781,8 +2781,13 @@ fn animate_motion_graphics(clock: Res<Clock>, mut shapes: Query<(&Graphic, &mut 
         *transform = match *graphic {
             Graphic::Spin(hub, angle) => {
                 // Blades are capsules along y; push each out from the hub along its own axis.
-                // A third of a turn brings the blades back; 17 of them per MOTION_LOOP.
-                let a = angle + 17.0 * (TAU / 3.0) / MOTION_LOOP * t;
+                // Spins up from rest to PEAK and back down twice per MOTION_LOOP: the speed goes
+                // as sin² of the phase, so the blur grows from nothing and shrinks again. That
+                // turns it PEAK · MOTION_LOOP / 2 per loop, 24 thirds of a turn, so it ends where
+                // it began.
+                const PEAK: f32 = 8.0 * PI;
+                let w = 4.0 * PI / MOTION_LOOP;
+                let a = angle + PEAK * (t / 2.0 - ops::sin(w * t) / (2.0 * w));
                 let rotation = Quat::from_rotation_z(a);
                 Transform::from_translation(hub + rotation * Vec3::Y * 0.95).with_rotation(rotation)
             }
@@ -2791,18 +2796,21 @@ fn animate_motion_graphics(clock: Res<Clock>, mut shapes: Query<(&Graphic, &mut 
                 Transform::from_xyz(x, y, transform.translation.z)
             }
             Graphic::Bounce(offset) => {
-                let u = (t + offset).rem_euclid(2.0);
-                let x = -7.0 + 2.0 * u;
-                let phase = (u * 2.0).fract();
-                let y = -1.6 + 3.2 * 4.0 * phase * (1.0 - phase);
-                Transform::from_xyz(x, y, 0.3)
+                // Bounces off the edges of the frame, 16 by 9 units, as a ball of radius 0.45:
+                // two round trips across and three up and down per MOTION_LOOP, so it ends
+                // where it began.
+                let tri = |trips: f32, half: f32| {
+                    let u = ((t + offset) * trips / MOTION_LOOP).rem_euclid(1.0);
+                    half * (2.0 * (2.0 * u - 1.0).abs() - 1.0)
+                };
+                Transform::from_xyz(tri(2.0, 8.0 - 0.45), tri(3.0, 4.5 - 0.45), 0.3)
             }
             Graphic::Orbit(center, radius, angle, speed) => {
                 let a = angle + speed * t;
                 Transform::from_translation(center + radius * Vec3::new(ops::cos(a), ops::sin(a), 0.0))
             }
             Graphic::Sting(at) => {
-                let u = t.rem_euclid(MOTION_LOOP / 2.0) / (MOTION_LOOP / 2.0);
+                let u = t.rem_euclid(MOTION_LOOP / 4.0) / (MOTION_LOOP / 4.0);
                 let grow = (u * 4.0).min(1.0);
                 let scale = grow * (2.0 - grow);
                 Transform::from_translation(at)

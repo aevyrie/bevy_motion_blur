@@ -40,7 +40,7 @@ CLIP_FPS = 60
 CLIP_ENV = {'MB_TIMESCALE': '1.0', 'MB_SHUTTER': '1.0', 'MB_MSAA': '1', 'MB_SPARSE': '1'}
 SHOWCASE = [
     # (id, eval scene, first frame, last frame, title, caption)
-    ('motion', 'motion', 1, 240, 'Motion graphics', 'Flat 2D shapes under an orthographic camera: a propeller, sliding bars, a bouncing ball, a turning ring of dots and a logo sting.'),
+    ('motion', 'motion', 1, 240, 'Motion graphics', 'Flat 2D shapes under an orthographic camera: a propeller that spins up from rest and back down, sliding bars, a ball bouncing off the edges, a turning ring of dots and a logo sting. Loops every 4 s.'),
     ('tracers', 'tracers', 50, 130, 'Tracers', 'Coloured rounds crossing the sky past a static camera.'),
     ('run', 'run', 20, 100, 'Runner, close up', 'A runner passing just in front of the camera.'),
     ('turn', 'car_turn', 32, 92, 'Car turn', 'A race car cornering at 30 m/s past a static camera.'),
@@ -149,6 +149,14 @@ def run_eval(d, env, last_file=None, timeout=900):
                 raise RuntimeError(f'eval timed out in {d}')
             time.sleep(0.5)
         p.wait()
+
+
+def frames_hash(d, a, b):
+    """What a clip's frames a..b hold: the hash of their PNG files."""
+    h = hashlib.sha1()
+    for f in range(a, b + 1):
+        h.update(file_hash(d / f'screenshot-f{f:03d}.png').encode())
+    return h.hexdigest()
 
 
 def tool(name):
@@ -327,7 +335,9 @@ def stage_encode(force):
     for cid, _, a, b, *_ in SHOWCASE:
         for cfg in ('old', 'new'):
             out = media / f'{cid}_{cfg}.mp4'
-            key = file_hash(CACHE / 'frames' / cfg / cid / '.stamp') + f'{W}x{H}crf22x{LOOP_REPEAT.get(cid, 1)}'
+            # Keyed on the frames themselves: a rebuilt eval that renders a clip the same, as any
+            # change to another scene does, leaves its video alone.
+            key = frames_hash(CACHE / 'frames' / cfg / cid, a, b) + f'{W}x{H}crf22x{LOOP_REPEAT.get(cid, 1)}'
             stamp = CACHE / 'encode' / f'{cid}_{cfg}.stamp'
             if not force and out.exists() and stamp.exists() and stamp.read_text() == key:
                 continue
