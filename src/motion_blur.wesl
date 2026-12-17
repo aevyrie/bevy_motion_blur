@@ -646,7 +646,14 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
         // A sample in front counts if its own blur reaches the center pixel. A sample behind counts
         // if the center pixel's blur reaches it, revealing the background behind the center.
-        let front = foreground * reaches(sample_distance, v_s_length) * w_b;
+        // A point spreads over its own blur, so it covers each pixel there for `1 / (2 |v_s|)` of
+        // the exposure, while the samples are spread over `2 * extent`: weighting a sample by
+        // `extent / |v_s|` makes the coverage that fraction. Without it, anything slower than the
+        // fastest motion nearby covers too little, and the ends of its blur fade out early: the
+        // tips of a spinning propeller, whose fastest point sets the whole neighborhood's speed.
+        // Capped, so that a nearly static sample next to something fast can't add much noise.
+        let front = foreground * reaches(sample_distance, v_s_length) * w_b
+            * min(extent / v_s_length, 4.0);
         let behind = background * reaches(sample_distance, v_c_length) * w_a;
         foreground_sum += sample_color * front;
         foreground_weight += front;
