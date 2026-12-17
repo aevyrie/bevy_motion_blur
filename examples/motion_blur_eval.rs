@@ -69,6 +69,9 @@ enum Scene {
     Reel,
     /// Flat, unlit shapes under an orthographic camera: 2D motion graphics.
     Motion,
+    /// A disc with a polar checker spinning at a constant `MB_SPIN` degrees a frame (default 12),
+    /// under an orthographic camera: shows whether blur follows arcs or runs off along chords.
+    Disc,
 }
 
 impl Scene {
@@ -125,6 +128,7 @@ fn main() {
         Ok("run") => Scene::Run,
         Ok("reel") => Scene::Reel,
         Ok("motion") => Scene::Motion,
+        Ok("disc") => Scene::Disc,
         _ if cfg!(target_arch = "wasm32") => Scene::Test,
         _ => Scene::Destruction,
     };
@@ -231,7 +235,8 @@ fn main() {
                 animate_test_runner.run_if(|s: Res<Scene>| matches!(*s, Scene::Test | Scene::Run)),
                 animate_run.run_if(resource_equals(Scene::Run)),
                 animate_reel.run_if(resource_exists::<Reel>),
-                animate_motion_graphics.run_if(resource_equals(Scene::Motion)),
+                animate_motion_graphics
+                    .run_if(|s: Res<Scene>| matches!(*s, Scene::Motion | Scene::Disc)),
                 orbit_camera.run_if(resource_exists::<Orbit>),
                 play_controls.run_if(resource_exists::<Play>),
                 hold_paused_frame.run_if(resource_exists::<Play>),
@@ -1032,6 +1037,7 @@ fn scene_name(scene: &Scene) -> &'static str {
         Scene::Run => "run",
         Scene::Reel => "reel",
         Scene::Motion => "motion",
+        Scene::Disc => "disc",
     }
 }
 
@@ -1041,6 +1047,7 @@ fn setup_scene(
     asset_server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
     camera: Single<(Entity, &mut Transform), With<Camera3d>>,
 ) {
     let (camera_entity, mut camera) = camera.into_inner();
@@ -1213,6 +1220,14 @@ fn setup_scene(
                 ..OrthographicProjection::default_3d()
             }));
             spawn_motion_graphics(&mut commands, &mut meshes, &mut materials);
+        }
+        Scene::Disc => {
+            *camera = Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y);
+            commands.entity(camera_entity).insert(Projection::Orthographic(OrthographicProjection {
+                scaling_mode: bevy::camera::ScalingMode::FixedVertical { viewport_height: 9.0 },
+                ..OrthographicProjection::default_3d()
+            }));
+            spawn_disc(&mut commands, &mut meshes, &mut materials, &mut images);
         }
         Scene::Run => {
             // Low and close, so the runner fills the frame and the limbs sweep over the grass.
@@ -2683,6 +2698,69 @@ enum Graphic {
     Orbit(Vec3, f32, f32, f32),
     /// A square that grows in, turns and shrinks away, on a loop.
     Sting(Vec3),
+    /// Turns about its own center at a constant rate, in radians per second.
+    Turn(Vec3, f32),
+}
+
+/// A disc with a polar checker (16 sectors by 6 rings) and one thin red spoke, spinning at a
+/// constant rate over a dark backdrop.
+fn spawn_disc(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) {
+    use bevy::asset::RenderAssetUsages;
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+    const N: u32 = 1024;
+    let mut data = Vec::with_capacity((N * N * 4) as usize);
+    for y in 0..N {
+        for x in 0..N {
+            let u = (x as f32 + 0.5) / N as f32 * 2.0 - 1.0;
+            let v = (y as f32 + 0.5) / N as f32 * 2.0 - 1.0;
+            let r = (u * u + v * v).sqrt();
+            let a = v.atan2(u).rem_euclid(TAU);
+            let sector = (a / TAU * 16.0) as u32;
+            let ring = (r * 6.0) as u32;
+            let spoke = (a < 0.012 / r.max(0.05)) && r > 0.1;
+            let c: [u8; 4] = if spoke {
+                [235, 60, 50, 255]
+            } else if (sector + ring) % 2 == 0 {
+                [235, 238, 245, 255]
+            } else {
+                [30, 60, 140, 255]
+            };
+            data.extend_from_slice(&c);
+        }
+    }
+    let image = images.add(Image::new(
+        Extent3d { width: N, height: N, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    ));
+    commands.spawn((
+        Mesh3d(meshes.add(Rectangle::new(40.0, 20.0))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.06, 0.08, 0.16),
+            unlit: true,
+            ..default()
+        })),
+        Transform::from_xyz(0.0, 0.0, -1.0),
+    ));
+    let degrees: f32 = std::env::var("MB_SPIN").ok().and_then(|v| v.parse().ok()).unwrap_or(12.0);
+    let center = Vec3::new(0.0, 0.0, 0.0);
+    commands.spawn((
+        Mesh3d(meshes.add(Circle::new(3.8).mesh().resolution(256))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color_texture: Some(image),
+            unlit: true,
+            ..default()
+        })),
+        Transform::from_translation(center),
+        Graphic::Turn(center, degrees.to_radians() * 60.0),
+    ));
 }
 
 fn spawn_motion_graphics(
@@ -2781,6 +2859,9 @@ fn animate_motion_graphics(clock: Res<Clock>, mut shapes: Query<(&Graphic, &mut 
     let t = clock.t();
     for (graphic, mut transform) in &mut shapes {
         *transform = match *graphic {
+            Graphic::Turn(center, speed) => {
+                Transform::from_translation(center).with_rotation(Quat::from_rotation_z(speed * t))
+            }
             Graphic::Spin(hub, angle) => {
                 // Blades are capsules along y; push each out from the hub along its own axis.
                 // Spins up from rest to PEAK and back down twice per MOTION_LOOP: the speed goes

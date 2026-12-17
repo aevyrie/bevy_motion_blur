@@ -298,6 +298,8 @@ pub struct MotionBlurPipelineKey {
     pass: MotionBlurPass,
     target_format: TextureFormat,
     prepare: MotionBlurPrepareKey,
+    /// Whether the scatter and gather passes follow curved paths, from the velocity history.
+    curved: bool,
 }
 
 /// Only the prepare pass reads the multisampled prepass textures and reprojects camera motion, so
@@ -360,6 +362,9 @@ impl SpecializedRenderPipeline for MotionBlurPipeline {
             _ => vec![],
         };
         let mut shader_defs = shader_defs;
+        if key.curved {
+            shader_defs.push("CURVED_MOTION".into());
+        }
         if std::env::var("MB_FORCE_WEBGL2").is_ok() {
             shader_defs.push("WEBGL2".into()); // TEMP-MB: exercise the WebGL2 fallback natively
         }
@@ -504,6 +509,13 @@ pub(crate) fn prepare_motion_blur_pipelines(
                     } else {
                         MotionBlurPrepareKey::default()
                     },
+                    curved: prepare_key.velocity_history
+                        && matches!(
+                            pass,
+                            MotionBlurPass::Scatter
+                                | MotionBlurPass::Gather
+                                | MotionBlurPass::HalfResolutionGather
+                        ),
                 },
             )
         };

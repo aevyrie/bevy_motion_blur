@@ -200,12 +200,15 @@ pub struct ReconstructionMotionBlur {
     /// instant. The streak of something turning fast, like a propeller, then leans outward ahead
     /// of it, by half of how far it turns in a frame. With this on, each pixel's motion is kept for
     /// the next frame, which reads it back to see how fast that point's motion is turning, and
-    /// turns its blur on by half of that.
+    /// turns its blur on by half of that. The blur also follows that turn, along an arc rather
+    /// than a straight line, so the rim of a spinning wheel stays round instead of smearing
+    /// outward.
     ///
     /// Off by default: it only shows on things turning by tens of degrees a frame, and keeping the
     /// motion costs a texture the size of the screen, written and read once per frame. At
-    /// 2560x1440 on an M5 MacBook Air that added 0.07 to 0.15 ms, 8 to 17% of the blur's cost.
-    /// Without compute shaders (WebGL2), this has no effect.
+    /// 2560x1440 on an M5 MacBook Air that added 0.10 to 0.28 ms, 15 to 38% of the blur's cost.
+    /// Off, it costs nothing: none of it is compiled in. Without compute shaders (WebGL2), this
+    /// has no effect.
     pub velocity_history: bool,
 }
 
