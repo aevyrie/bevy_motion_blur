@@ -192,21 +192,25 @@ pub struct ReconstructionMotionBlur {
     /// objects leave longer streaks, but those streaks get noisier, because the same number of
     /// samples are spread over more pixels.
     pub max_blur: f32,
-    /// Point each pixel's blur along its motion at the rendered instant, rather than along its
-    /// motion over the last frame.
+    /// Blur turning motion along the curve it follows, rather than along a straight line.
     ///
-    /// A motion vector is the chord from where a point was a frame ago to where it is now, so it
-    /// points along the motion of half a frame ago, and the blur is centered on the rendered
-    /// instant. The streak of something turning fast, like a propeller, then leans outward ahead
-    /// of it, by half of how far it turns in a frame. With this on, each pixel's motion is kept for
-    /// the next frame, which reads it back to see how fast that point's motion is turning, and
-    /// turns its blur on by half of that. The blur also follows that turn, along an arc rather
-    /// than a straight line, so the rim of a spinning wheel stays round instead of smearing
-    /// outward.
+    /// A motion vector is the chord from where a point was a frame ago to where it is now, so
+    /// blurring along it is right for things moving in straight lines, but not for things turning
+    /// fast: the streak of a spinning propeller leans outward ahead of it, and the rim of a
+    /// spinning wheel smears outward across whatever is behind it.
+    ///
+    /// With this on, each pixel's motion and depth are kept for the next two frames. From where a
+    /// point is now and where it was in each of the last two frames, its blur follows the circle
+    /// through those three positions in 3D, seen from the camera: a circle when the object turns
+    /// face-on to the camera, an ellipse when it is seen at an angle, as most wheels are. Where
+    /// the history is missing or doesn't fit a circle, for example in the first frames after a
+    /// point comes into view, the blur follows an arc through its positions on screen, or a
+    /// straight line. The blur is centered on the rendered instant, and the rim of a spinning
+    /// wheel stays round.
     ///
     /// Off by default: it only shows on things turning by tens of degrees a frame, and keeping the
-    /// motion costs a texture the size of the screen, written and read once per frame. At
-    /// 2560x1440 on an M5 MacBook Air that added 0.10 to 0.28 ms, 15 to 38% of the blur's cost.
+    /// history costs a texture the size of the screen, written and read once per frame. At
+    /// 2560x1440 on an M5 MacBook Air, this added up to 0.38 ms, about a third of the blur's cost.
     /// Off, it costs nothing: none of it is compiled in. Without compute shaders (WebGL2), this
     /// has no effect.
     pub velocity_history: bool,

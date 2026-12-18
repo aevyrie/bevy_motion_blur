@@ -159,7 +159,7 @@ _inputs = None
 # to any scene. Bump a scene's entry when its code in the eval changes, and EVAL_EPOCH when code
 # every scene shares does (capture, clock, lighting, the camera).
 EVAL_EPOCH = 1
-SCENE_EPOCH = {'motion': 2, 'wheel': 2}
+SCENE_EPOCH = {'motion': 3, 'wheel': 2}
 
 
 def render_key(env):
@@ -167,9 +167,11 @@ def render_key(env):
     scene, then for the new filter the plugin's source and the shader it loads at run time."""
     global _inputs
     if _inputs is None:
+        # Comments are left out, so documenting the plugin doesn't re-render every clip.
         plugin = hashlib.sha1()
         for f in sorted((CRATE / 'src').glob('*')):
-            plugin.update(f.name.encode() + f.read_bytes())
+            code = [l for l in f.read_text().splitlines() if not l.strip().startswith('//')]
+            plugin.update(f.name.encode() + '\n'.join(code).encode())
         _inputs = (file_hash(CRATE / 'Cargo.lock'), plugin.hexdigest())
     lock, plugin = _inputs
     new = env.get('MB_IMPL') != 'old' and 'MB_OFF' not in env
@@ -206,11 +208,6 @@ def run_eval(d, env, last_file=None, timeout=900):
                 raise RuntimeError(f'eval timed out in {d}')
             time.sleep(0.1)
         p.wait()
-
-
-# Two renders count as the same when no frame's mean difference exceeds this, in 8-bit levels: runs of
-# the same build differ by up to about 1.7, real changes by far more.
-SAME_FRAMES = 2.0
 
 
 def frames_diff(old, new, a, b):
@@ -260,9 +257,10 @@ def stage_render(force):
             key = render_key(env)
             if not force and stamp_ok(d, key):
                 continue
-            # Render beside the cached frames, then keep the cached ones if they look the same:
-            # the GPU's output varies a little from run to run, and frames that stay byte for
-            # byte the same let the encode stage skip the clip.
+            # Render beside the cached frames and report how far they moved. The new frames always
+            # replace them: a change confined to a small part of the frame, such as a wheel, hardly
+            # moves the frame's average, so no threshold on it can tell a change from the GPU's
+            # run-to-run noise.
             tmp = d.with_name(cid + '.next')
             shutil.rmtree(tmp, ignore_errors=True)
             t0 = time.time()
@@ -271,13 +269,9 @@ def stage_render(force):
             if n != b - a + 1:
                 raise RuntimeError(f'{cfg}/{cid}: {n} of {b - a + 1} frames, see {tmp}/run.log')
             diff = frames_diff(d, tmp, a, b)
-            if diff is not None and diff < SAME_FRAMES:
-                shutil.rmtree(tmp)
-                verdict = f'same as cached (worst frame {diff:.3f})'
-            else:
-                shutil.rmtree(d, ignore_errors=True)
-                tmp.rename(d)
-                verdict = 'new' if diff is None else f'changed (worst frame {diff:.3f})'
+            shutil.rmtree(d, ignore_errors=True)
+            tmp.rename(d)
+            verdict = 'new' if diff is None else f'worst frame {diff:.3f} from the last render'
             write_stamp(d, key)
             log(f'render {cfg}/{cid}: {n} frames in {time.time() - t0:.0f}s, {verdict}')
 

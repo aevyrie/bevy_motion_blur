@@ -2978,6 +2978,25 @@ fn spawn_motion_graphics(
             Graphic::Quadrant(disc, k as f32 * PI / 2.0),
         ));
     }
+    // Rim details turning with it: a ring near the edge, which should stay a crisp ring however
+    // fast it spins, and a ring of dots inside it, which should blur together into a band.
+    let ring = Annulus::new(1.38, 1.5).mesh().resolution(96).build().translated_by(Vec3::Z * 0.02);
+    commands.spawn((
+        Mesh3d(meshes.add(ring)),
+        MeshMaterial3d(ink.clone()),
+        Transform::from_translation(disc),
+        Graphic::Quadrant(disc, 0.0),
+    ));
+    let dot = Circle::new(0.1).mesh().build().translated_by(Vec3::new(1.12, 0.0, 0.02));
+    let dot = meshes.add(dot);
+    for k in 0..12 {
+        commands.spawn((
+            Mesh3d(dot.clone()),
+            MeshMaterial3d(coral.clone()),
+            Transform::from_translation(disc),
+            Graphic::Quadrant(disc, k as f32 * TAU / 12.0),
+        ));
+    }
     // A logo sting.
     commands.spawn((
         Mesh3d(meshes.add(Rectangle::new(2.4, 2.4))),
@@ -3001,9 +3020,9 @@ fn animate_motion_graphics(clock: Res<Clock>, mut shapes: Query<(&Graphic, &mut 
                 // Blades are capsules along y; push each out from the hub along its own axis.
                 // Spins up from rest to PEAK and back down twice per MOTION_LOOP: the speed goes
                 // as sin² of the phase, so the blur grows from nothing and shrinks again. That
-                // turns it PEAK · MOTION_LOOP / 2 per loop, 12 thirds of a turn, so it ends where
-                // it began. At its peak it turns 12° a frame at 60 fps.
-                const PEAK: f32 = 4.0 * PI;
+                // turns it PEAK · MOTION_LOOP / 2 per loop, 12 whole turns, so it ends where it
+                // began. At its peak it turns 36° a frame at 60 fps.
+                const PEAK: f32 = 12.0 * PI;
                 let w = 4.0 * PI / MOTION_LOOP;
                 let a = angle + PEAK * (t / 2.0 - ops::sin(w * t) / (2.0 * w));
                 let rotation = Quat::from_rotation_z(a);
@@ -3030,10 +3049,10 @@ fn animate_motion_graphics(clock: Res<Clock>, mut shapes: Query<(&Graphic, &mut 
                 Transform::from_xyz(x, y, 0.3)
             }
             Graphic::Quadrant(center, angle) => {
-                // As the propeller, but backwards and half as fast again: 12 half turns per
-                // MOTION_LOOP, so the pattern (which repeats every half turn) ends where it began.
-                // At its peak it turns 18° a frame at 60 fps.
-                const PEAK: f32 = -6.0 * PI;
+                // As the propeller, but backwards and half as fast again: 18 whole turns per
+                // MOTION_LOOP, so it ends where it began. At its peak it turns 54° a frame at
+                // 60 fps.
+                const PEAK: f32 = -18.0 * PI;
                 let w = 4.0 * PI / MOTION_LOOP;
                 let a = angle + PEAK * (t / 2.0 - ops::sin(w * t) / (2.0 * w));
                 Transform::from_translation(center).with_rotation(Quat::from_rotation_z(a))
