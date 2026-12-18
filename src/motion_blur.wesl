@@ -241,8 +241,8 @@ fn same_surface(last: vec4<f32>, linear_depth: f32) -> bool {
 /// it points along the motion of half a frame ago: blurred about the rendered position, the
 /// streak of a turning object leans outward ahead of it. The chord before it, read back from where
 /// the point was a frame ago, says how fast the motion is turning, and turning the chord on by
-/// half of that turn points it along the motion now. Only the direction changes: correcting the
-/// length from the same two chords made the blur of spinning objects worse.
+/// half of that turn points it along the motion now. The chord is also shorter than the arc the
+/// point sweeps, by `sin(turn / 2) / (turn / 2)`, so it is lengthened to the arc.
 @if(VELOCITY_HISTORY)
 fn centered_motion(coords: vec2<i32>, motion: vec2<f32>, linear_depth: f32) -> vec3<f32> {
     // Where the point was a frame ago.
@@ -280,17 +280,23 @@ fn centered_motion(coords: vec2<i32>, motion: vec2<f32>, linear_depth: f32) -> v
             return vec3(motion, 0.0);
         }
     }
-    // Half the turn, at most 15 degrees, so that a bad match can't do much.
     let turn = atan2(last.x * motion.y - last.y * motion.x, dot(last.xy, motion));
-    let half = clamp(0.5 * turn, -0.26, 0.26);
+    // A point turning steadily moves about as far each frame: two chords of very different
+    // lengths are a bad match, so trust only a small turn from them, at most 15 degrees. A good
+    // match is used in full: clamping it leaves the blur of anything turning faster than about
+    // 30 degrees a frame pointing off its circle, and it smears out past the object's outline.
+    let ratio = length(last.xy) / length(motion);
+    let plausible = ratio > 0.67 && ratio < 1.5;
+    let half = select(clamp(0.5 * turn, -0.26, 0.26), 0.5 * turn, plausible);
     let c = cos(half);
     let s = sin(half);
-    // The path turns by the same angle over each frame's length of it, so it bends by
-    // `turn / |motion|` radians per pixel.
+    // A chord of a circle subtending `turn` has length `2 r sin(turn / 2)`: the path bends by
+    // `1 / r` radians per pixel, and the arc is `r turn` long.
+    let stretch = select(1.0, half / sin(half), abs(half) > 1e-3);
     return vec3(
-        c * motion.x - s * motion.y,
-        s * motion.x + c * motion.y,
-        2.0 * half / length(motion),
+        (c * motion.x - s * motion.y) * stretch,
+        (s * motion.x + c * motion.y) * stretch,
+        2.0 * sin(half) / length(motion),
     );
 }
 
@@ -469,7 +475,7 @@ fn scatter_fragment(in: ScatterOutput) -> @location(0) vec4<f32> {
         // passes this tile, rather than where it left the source tile.
         let speed = length(velocity);
         let along = dot(in.position.xy - in.source, velocity / max(speed, 1e-6)) * f32(TILE_SIZE);
-        let turn = clamp(in.curvature * along, -0.5, 0.5);
+        let turn = clamp(in.curvature * along, -3.0, 3.0);
         let c = cos(turn);
         let s = sin(turn);
         velocity = vec2(c * velocity.x - s * velocity.y, s * velocity.x + c * velocity.y);
@@ -575,15 +581,29 @@ fn sample_noise(p: vec2<i32>, screen_size: vec2<i32>) -> vec2<f32> {
 fn sweep_coverage(offset: vec2<f32>, direction: vec2<f32>, distance: f32, curvature: f32) -> f32 {
     // The sample's path bends by `curvature`, so measure from that curve rather than its tangent.
     let along = dot(offset, direction);
-    let perpendicular = abs(offset.x * direction.y - offset.y * direction.x - 0.5 * curvature * along * along);
+    var perpendicular = abs(offset.x * direction.y - offset.y * direction.x - 0.5 * curvature * along * along);
+    if abs(curvature) > 1e-4 {
+        // Distance from the circle the sample moves on: `offset` runs from the center pixel to
+        // the sample, and the circle is centered `center` beyond the sample.
+        let center = vec2(-direction.y, direction.x) / curvature;
+        perpendicular = abs(length(offset + center) - 1.0 / abs(curvature));
+    }
     return saturate(2.0 - perpendicular / (1.0 + 0.1 * distance));
 }
 
 /// The point `distance` pixels (signed) along a path through the pixel that starts out along
-/// `direction` and turns by `curvature` radians per pixel: a parabola close to the arc that a
-/// turning object follows, so that the blur of something spinning follows its circle.
+/// `direction` and turns by `curvature` radians per pixel: the arc that a turning object follows,
+/// so that the blur of something spinning follows its circle.
 fn along_path(direction: vec2<f32>, distance: f32, curvature: f32) -> vec2<f32> {
-    return direction * distance + vec2(-direction.y, direction.x) * (0.5 * curvature * distance * distance);
+    let a = curvature * distance;
+    // Near zero turn, the parabola that the arc tends to, without dividing by the curvature. Past
+    // that, the arc itself.
+    if abs(a) < 1e-3 {
+        return direction * distance + vec2(-direction.y, direction.x) * (0.5 * curvature * distance * distance);
+    }
+    // The parabola alone drifts off the arc by a tenth of the radius over a 100 degree turn, the
+    // blur of a wheel turning 100 degrees a frame.
+    return (direction * sin(a) + vec2(-direction.y, direction.x) * (1.0 - cos(a))) / curvature;
 }
 
 /// The gather pass's output alpha. At half resolution it carries the blurred pixel's linear depth,
