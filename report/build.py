@@ -2,7 +2,7 @@
 """Builds the old-vs-new motion blur report from scratch: renders every scene with both filters,
 scores them against ground truth, times them, encodes the clips and writes `out/index.html`.
 
-    python3 report/build.py [--only render,gt,score,timing,encode,html] [--force]
+    python3 report/build.py [--only render,shutter,gt,score,spin,timing,encode,html] [--force]
 
 Everything expensive is cached in `report/cache`, keyed on what it depends on (the eval binary, the
 shader and the settings), so a rebuild only redoes what changed. Ground truth is keyed on the scene
@@ -38,9 +38,12 @@ CONFIGS = {
 # runs at 60 eval frames per second times MB_TIMESCALE, so a time scale of 1 is real time at 60 fps.
 CLIP_FPS = 60
 CLIP_ENV = {'MB_TIMESCALE': '1.0', 'MB_SHUTTER': '1.0', 'MB_MSAA': '1', 'MB_SPARSE': '1'}
+# The clips show the new filter with velocity history on, so turning motion blurs along its curve.
+CLIP_NEW = {**CONFIGS['new'], 'MB_HISTORY': '1'}
 SHOWCASE = [
     # (id, eval scene, first frame, last frame, title, caption)
-    ('motion', 'motion', 1, 240, 'Motion graphics', 'Flat 2D shapes under an orthographic camera: a propeller that spins up from rest and back down, sliding bars, a ball bouncing off the edges, a turning ring of dots and a logo sting. Loops every 4 s.'),
+    ('motion', 'motion', 1, 240, 'Motion graphics', 'Flat 2D shapes under an orthographic camera: a propeller that spins up from rest and back down, sliding bars, a ball bouncing off the edges, a disc in four coloured quadrants that spins up faster still, and a logo sting. Loops every 4 s.'),
+    ('wheel', 'wheel', 1, 240, 'Spinning wheels', 'A Porsche 911 accelerating hard from a standstill, the camera tracking alongside: over 4 s its wheels spin up from still to 99&deg; a frame, shown in the corner, so you can see where each filter gives out.'),
     ('tracers', 'tracers', 50, 130, 'Tracers', 'Coloured rounds crossing the sky past a static camera.'),
     ('run', 'run', 20, 100, 'Runner, close up', 'A runner passing just in front of the camera.'),
     ('turn', 'car_turn', 32, 92, 'Car turn', 'A race car cornering at 30 m/s past a static camera.'),
@@ -50,30 +53,40 @@ SHOWCASE = [
     ('test', 'test', 80, 240, 'Test scene', 'A runner in place, a fast pillar and a box over a plain wall.'),
 ]
 
-# Shutter angle: the runner and the jet pass at 60 and 120 fps with a 180 degree shutter, and at
-# 120 fps with the blur sized for 30 fps whatever the frame rate, as Unreal does by default
-# (`r.MotionBlur.TargetFPS` = 30), which at 120 fps is a 720 degree shutter. Scene time runs at
-# 60 eval frames per second times MB_TIMESCALE, so a 120 fps clip uses half the time scale. Each
-# clip is centered on the middle of its showcase clip, and spans about a second.
+# The wheel clip's car accelerates at ROLL_ACCEL from rest (see the eval), its wheels 0.4834 m in
+# radius: each frame is stamped with how far they turn in it.
+ROLL_ACCEL, WHEEL_RADIUS = 12.5, 0.4834
+
+
+def wheel_label(f):
+    speed = ROLL_ACCEL * f / CLIP_FPS
+    return f'{math.degrees(speed / WHEEL_RADIUS / CLIP_FPS):.0f}° a frame · {speed * 3.6:.0f} km/h'
+
+
+# Text stamped in the corner of each frame of a clip, by frame.
+CLIP_LABELS = {'wheel': wheel_label}
+
 # Clips whose scene repeats exactly over the clip are stored this many times over, so the
 # browser's restart at the end of the file, which holds a frame for a moment, comes less often.
 LOOP_REPEAT = {'motion': 3}
 
-SHUTTER = [
-    # (id, eval scene, fps, time scale, shutter, first frame, last frame, label). Every clip is
-    # one second long, so a row's clips loop together.
-    ('run24', 'run', 24, '2.5', '0.5', 48, 71, '24 fps, 180° (film)'),
-    ('run60', 'run', 60, '1.0', '0.5', 30, 89, '60 fps, 180°'),
-    ('run120', 'run', 120, '0.5', '0.5', 1, 120, '120 fps, 180°'),
-    ('run120fixed', 'run', 120, '0.5', '2.0', 1, 120, '120 fps, blur fixed at 30 fps'),
-    ('jet24', 'jet', 24, '2.5', '0.5', 50, 73, '24 fps, 180° (film)'),
-    ('jet60', 'jet', 60, '1.0', '0.5', 32, 91, '60 fps, 180°'),
-    ('jet120', 'jet', 120, '0.5', '0.5', 2, 121, '120 fps, 180°'),
-    ('jet120fixed', 'jet', 120, '0.5', '2.0', 2, 121, '120 fps, blur fixed at 30 fps'),
-]
-# (eval scene, title, default playback speed)
-SHUTTER_ROWS = [('run', 'Runner', 1), ('jet', 'Jet pass', 1)]
-SHUTTER_ENV = {'MB_MSAA': '1', **CONFIGS['new']}
+# Shutter angle: the treadmill runner's feet at 30 and 120 fps, with the blur following each
+# frame's own motion (a 180 degree shutter), and with it sized for 30 fps whatever the frame rate,
+# as Unreal does by default (`r.MotionBlur.TargetFPS` = 30), which at 120 fps is a 720 degree
+# shutter. Scene time runs at 60 eval frames a second times MB_TIMESCALE, so a clip at F fps uses
+# a time scale of 60 / F, and its frame f is at f / F seconds. The clip covers SHUTTER_SPAN
+# seconds from SHUTTER_T0, each 120 fps frame shown for SHUTTER_HOLD seconds.
+SHUTTER_SCENE = 'test'
+SHUTTER_T0 = 3.5
+SHUTTER_SPAN = 0.2
+SHUTTER_HOLD = 1 / 8
+SHUTTER_CROP = (760, 960, 1240, 1230)
+# (id, fps, shutter as a fraction of the frame)
+SHUTTER_RUNS = [('s30', 30, '0.5'), ('s120', 120, '0.5'), ('s120fixed', 120, '2.0')]
+# Rows of the grid: (label, left run, right run).
+SHUTTER_GRID = [('30 fps', 's30', 's30'), ('120 fps', 's120', 's120fixed')]
+SHUTTER_COLUMNS = ['Bevy: 180° shutter', 'Blur fixed at 30 fps (Unreal’s default)']
+SHUTTER_ENV = {'MB_MSAA': '1', **CONFIGS['new'], 'MB_HISTORY': '1'}
 
 # Ground truth: each frame averaged from `n` unblurred renders spread over the default shutter.
 GT_ENV = {'MB_HDR': '1', 'MB_HEADLESS': '1', 'MB_SPARSE': '1', 'MB_NOBLOOM': '1'}
@@ -88,11 +101,18 @@ GROUND_TRUTH = [
 SCORE_RUNS = {'old': 1, 'new': 2, 'full': 2}
 # Comparison sheets: (eval scene, frame, crop x0 y0 x1 y1, caption).
 SHEETS = [
-    ('test', 67, (520, 600, 1300, 1220),
-     'Test scene, frame 67. The new filter blurs the hands, knee and feet past the outline and smears the box’s leading edge over the wall, as the truth does; the old one keeps a hard edge around each.'),
     ('tracers', 60, (700, 240, 1860, 940),
      'Tracers, frame 60. The new streaks match the truth in position and length; the old filter leaves each round a ball.'),
 ]
+
+# Spinning disc: a polar checker turning at a constant rate, which a straight blur cuts across.
+# Ground truth averages the whole of a 360° shutter; the filters run with the blur cap off.
+SPIN_ENV = {**GT_ENV, 'MB_SCENE': 'disc', 'MB_SHOTS': '60', 'MB_TIMESCALE': '1.0', 'MB_SHUTTER': '1.0'}
+SPIN_SPEEDS = [24, 12]  # degrees a frame; the sheet shows the first
+SPIN_SUBFRAMES = 32
+SPIN_CONFIGS = [('old', 'Old', CONFIGS['old']), ('new', 'New', CONFIGS['new']),
+                ('history', 'New, velocity history', {**CONFIGS['new'], 'MB_HISTORY': '1'})]
+SPIN_CROP = (1280, 720, 1980, 1420)  # the lower right quarter of the disc, rim included
 
 # GPU timing: median over 400 frames.
 # Each configuration is timed this many times; the lowest median is kept.
@@ -198,7 +218,7 @@ def stage_render(force):
     for cid, scene, a, b, *_ in SHOWCASE:
         for cfg in ('old', 'new'):
             d = CACHE / 'frames' / cfg / cid
-            env = {**CLIP_ENV, **CONFIGS[cfg], 'MB_SCENE': scene, 'MB_SHOTS': f'{a}-{b}'}
+            env = {**CLIP_ENV, **(CLIP_NEW if cfg == 'new' else CONFIGS[cfg]), 'MB_SCENE': scene, 'MB_SHOTS': f'{a}-{b}'}
             key = inputs_hash() + json.dumps(env, sort_keys=True)
             if not force and stamp_ok(d, key):
                 continue
@@ -224,16 +244,23 @@ def stage_render(force):
             log(f'render {cfg}/{cid}: {n} frames in {time.time() - t0:.0f}s, {verdict}')
 
 
+def shutter_frames(fps):
+    """The eval frames of a run at `fps` that cover the clip."""
+    a = round(SHUTTER_T0 * fps)
+    return a, a + round(SHUTTER_SPAN * fps) - 1
+
+
 def stage_shutter(force):
+    """Renders each run of the shutter comparison, then lays them out two by two, stepping
+    through the 120 fps frames in slow motion while the 30 fps frames hold for four of them."""
     media = OUT / 'media'
     media.mkdir(parents=True, exist_ok=True)
-    W, H = 960, 540
-    for cid, scene, fps, scale, shutter, a, b, _ in SHUTTER:
+    for cid, fps, shutter in SHUTTER_RUNS:
         d = CACHE / 'frames' / 'shutter' / cid
-        env = {**SHUTTER_ENV, 'MB_SCENE': scene, 'MB_TIMESCALE': scale, 'MB_SHUTTER': shutter, 'MB_SHOTS': f'{a}-{b}'}
+        a, b = shutter_frames(fps)
+        env = {**SHUTTER_ENV, 'MB_SCENE': SHUTTER_SCENE, 'MB_TIMESCALE': str(60 / fps), 'MB_SHUTTER': shutter, 'MB_SHOTS': f'{a}-{b}'}
         key = inputs_hash() + json.dumps(env, sort_keys=True)
-        out = media / f'{cid}.mp4'
-        if not force and stamp_ok(d, key) and out.exists():
+        if not force and stamp_ok(d, key):
             continue
         shutil.rmtree(d, ignore_errors=True)
         t0 = time.time()
@@ -241,20 +268,52 @@ def stage_shutter(force):
         n = len(list(d.glob('screenshot-*.png')))
         if n != b - a + 1:
             raise RuntimeError(f'shutter/{cid}: {n} of {b - a + 1} frames, see {d}/run.log')
-        tmp = CACHE / 'encode' / cid
-        shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True)
-        for i, f in enumerate(range(a, b + 1)):
-            im = Image.open(d / f'screenshot-f{f:03d}.png').convert('RGB').resize((W, H), Image.LANCZOS)
-            im.save(tmp / f'{i:04d}.png')
-            if i == (b - a) // 2:
-                im.save(media / f'{cid}.jpg', quality=82)
-        subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-framerate', str(fps), '-i', str(tmp / '%04d.png'),
-                        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '22', '-preset', 'slow',
-                        '-movflags', '+faststart', '-an', str(out)], check=True)
-        shutil.rmtree(tmp)
         write_stamp(d, key)
-        log(f'shutter {cid}: {n} frames in {time.time() - t0:.0f}s, {out.stat().st_size // 1024} KiB')
+        log(f'shutter {cid}: {n} frames in {time.time() - t0:.0f}s')
+
+    x0, y0, x1, y1 = SHUTTER_CROP
+    scale = 1.5
+    cw, ch = int((x1 - x0) * scale), int((y1 - y0) * scale)
+    head, side, gap = 56, 150, 8
+    font = ImageFont.truetype(FONT, 28)
+    small = ImageFont.truetype(FONT, 24)
+    steps = round(SHUTTER_SPAN * 120)
+    frames = {cid: shutter_frames(fps)[0] for cid, fps, _ in SHUTTER_RUNS}
+    fps_of = {cid: fps for cid, fps, _ in SHUTTER_RUNS}
+    key = json.dumps([[(c, file_hash(CACHE / 'frames' / 'shutter' / c / '.stamp')) for c, _, _ in SHUTTER_RUNS],
+                      SHUTTER_CROP, SHUTTER_GRID, SHUTTER_COLUMNS, SHUTTER_HOLD, scale])
+    out = media / 'shutter.mp4'
+    stamp = CACHE / 'encode' / 'shutter.stamp'
+    if not force and out.exists() and stamp.exists() and stamp.read_text() == key:
+        return
+    tmp = CACHE / 'encode' / 'shutter'
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    W = side + 2 * cw + gap
+    H = head + 2 * ch + gap
+    for i in range(steps):
+        sheet = Image.new('RGB', (W + W % 2, H + H % 2), (8, 26, 46))
+        d = ImageDraw.Draw(sheet)
+        for c, label in enumerate(SHUTTER_COLUMNS):
+            d.text((side + c * (cw + gap) + 12, 14), label, font=font, fill=(233, 243, 251))
+        for r, (label, *cells) in enumerate(SHUTTER_GRID):
+            y = head + r * (ch + gap)
+            d.text((16, y + ch // 2 - 34), label, font=font, fill=(233, 243, 251))
+            for c, cid in enumerate(cells):
+                f = frames[cid] + i * fps_of[cid] // 120
+                im = Image.open(CACHE / 'frames' / 'shutter' / cid / f'screenshot-f{f:03d}.png').convert('RGB')
+                sheet.paste(im.crop(SHUTTER_CROP).resize((cw, ch), Image.LANCZOS), (side + c * (cw + gap), y))
+            n = i * fps_of[cells[0]] // 120 + 1
+            d.text((16, y + ch // 2 + 4), f'frame {n}', font=small, fill=(159, 182, 204))
+        sheet.save(tmp / f'{i:04d}.png')
+        if i == 0:
+            sheet.save(media / 'shutter.jpg', quality=85)
+    subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-framerate', str(round(1 / SHUTTER_HOLD)), '-i', str(tmp / '%04d.png'),
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '20', '-preset', 'slow',
+                    '-movflags', '+faststart', '-an', str(out)], check=True)
+    shutil.rmtree(tmp)
+    stamp.write_text(key)
+    log(f'shutter grid: {steps} steps, {out.stat().st_size // 1024} KiB')
 
 
 def stage_gt(force):
@@ -309,6 +368,64 @@ def stage_score(force):
             (d / 'scores.json').write_text(json.dumps(scores))
             write_stamp(d, key)
             log(f'score {cfg}/{scene}: ' + ', '.join(f'{f}: {statistics.mean(s["rmse"] for s in v):.2f}' for f, v in scores.items()))
+
+
+def stage_spin(force):
+    """Ground truth and each configuration on the spinning disc, at each speed."""
+    for deg in SPIN_SPEEDS:
+        base = {**SPIN_ENV, 'MB_SPIN': str(deg)}
+        gt = CACHE / 'spin' / str(deg) / 'gt'
+        key = json.dumps([base, SPIN_SUBFRAMES], sort_keys=True)
+        if force or not stamp_ok(gt, key):
+            shutil.rmtree(gt, ignore_errors=True)
+            work = gt / 'work'
+            t0 = time.time()
+            for k in range(SPIN_SUBFRAMES):
+                for f in work.glob('screenshot-*'):
+                    f.unlink()
+                run_eval(work, {**base, 'MB_OFF': '1', 'MB_TIME_OFFSET': str((k + 0.5) / SPIN_SUBFRAMES - 0.5)})
+                subprocess.run([tool('hdracc'), str(gt / 'f060.acc'), str(work / 'screenshot-f060.hdr16')], check=True)
+            run_eval(gt / 'sharp', {**base, 'MB_OFF': '1'})
+            shutil.rmtree(work)
+            write_stamp(gt, key)
+            log(f'spin {deg}: ground truth x {SPIN_SUBFRAMES} in {time.time() - t0:.0f}s')
+        for cfg, _, env in SPIN_CONFIGS:
+            d = CACHE / 'spin' / str(deg) / cfg
+            full = {**base, **env, 'MB_MAXBLUR': '1'}
+            k2 = inputs_hash() + json.dumps(full, sort_keys=True)
+            if not force and stamp_ok(d, k2):
+                continue
+            shutil.rmtree(d, ignore_errors=True)
+            run_eval(d, full)
+            out = subprocess.run([tool('hdrerr'), str(gt / 'sharp' / 'screenshot-f060.hdr16'), str(d / 'screenshot-f060.hdr16'), '-',
+                                  str(gt / 'f060.acc')], check=True, capture_output=True, text=True).stdout
+            score = {k: float(v) for k, v in re.findall(r'(\w+)=([\d.]+)', out)}
+            (d / 'score.json').write_text(json.dumps(score))
+            write_stamp(d, k2)
+            log(f'spin {deg} {cfg}: {score["rmse"]:.2f}')
+
+
+def spin_rmse(deg, cfg):
+    return json.loads((CACHE / 'spin' / str(deg) / cfg / 'score.json').read_text())['rmse']
+
+
+def make_spin_sheet(deg, path):
+    """Ground truth and the three configurations on the disc, two by two."""
+    x0, y0, x1, y1 = SPIN_CROP
+    font = ImageFont.truetype(FONT, 26)
+    panels = [('Ground truth', load_acc(CACHE / 'spin' / str(deg) / 'gt' / 'f060.acc'))]
+    for cfg, label, _ in SPIN_CONFIGS:
+        panels.append((f'{label} ({spin_rmse(deg, cfg):.1f})', load_hdr16(CACHE / 'spin' / str(deg) / cfg / 'screenshot-f060.hdr16')))
+    s, g = 0.75, 8
+    w, h = int((x1 - x0) * s), int((y1 - y0) * s)
+    sheet = Image.new('RGB', (w * 2 + g, h * 2 + g), (10, 37, 64))
+    for i, (label, a) in enumerate(panels):
+        t = Image.fromarray(display(a[y0:y1, x0:x1])).resize((w, h), Image.LANCZOS)
+        d = ImageDraw.Draw(t)
+        d.rectangle((0, 0, w, 40), fill=(10, 37, 64))
+        d.text((12, 6), label, font=font, fill=(255, 255, 255))
+        sheet.paste(t, ((i % 2) * (w + g), (i // 2) * (h + g)))
+    sheet.save(path, quality=88)
 
 
 def stage_timing(force):
@@ -370,7 +487,7 @@ def stage_encode(force):
             out = media / f'{cid}_{cfg}.mp4'
             # Keyed on the frames themselves: a rebuilt eval that renders a clip the same, as any
             # change to another scene does, leaves its video alone.
-            key = frames_hash(CACHE / 'frames' / cfg / cid, a, b) + f'{W}x{H}crf22x{LOOP_REPEAT.get(cid, 1)}'
+            key = frames_hash(CACHE / 'frames' / cfg / cid, a, b) + f'{W}x{H}crf22x{LOOP_REPEAT.get(cid, 1)}' + ('label1' if cid in CLIP_LABELS else '')
             stamp = CACHE / 'encode' / f'{cid}_{cfg}.stamp'
             if not force and out.exists() and stamp.exists() and stamp.read_text() == key:
                 continue
@@ -379,6 +496,8 @@ def stage_encode(force):
             tmp.mkdir(parents=True)
             for i, f in enumerate(range(a, b + 1)):
                 im = Image.open(CACHE / 'frames' / cfg / cid / f'screenshot-f{f:03d}.png').convert('RGB').resize((W, H), Image.LANCZOS)
+                if cid in CLIP_LABELS:
+                    stamp_label(im, CLIP_LABELS[cid](f))
                 for k in range(LOOP_REPEAT.get(cid, 1)):
                     im.save(tmp / f'{k * (b - a + 1) + i:04d}.png')
                 if i == 0:
@@ -389,6 +508,16 @@ def stage_encode(force):
             shutil.rmtree(tmp)
             stamp.write_text(key)
             log(f'encode {cid}_{cfg}: {out.stat().st_size // 1024} KiB')
+
+
+def stamp_label(im, text):
+    """Writes `text` in the lower left corner of `im`, on a dark plate."""
+    draw = ImageDraw.Draw(im)
+    f = ImageFont.truetype(FONT, 30)
+    x0, y0, x1, y1 = draw.textbbox((0, 0), text, font=f)
+    x, y = 24, im.height - 24 - (y1 - y0)
+    draw.rounded_rectangle((x - 12, y - 10, x + x1 - x0 + 12, y + y1 - y0 + 12), 8, fill=(0, 0, 0))
+    draw.text((x - x0, y - y0), text, font=f, fill=(255, 255, 255))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -468,6 +597,12 @@ svg.bars .tick.sub{fill:var(--mute);font-size:12px}
 svg.bars .track{stroke:#3a5c7e;stroke-width:2}svg.bars .dot{stroke:var(--bg);stroke-width:2}
 .chart .tip{position:absolute;pointer-events:none;background:#020b16;border:1px solid var(--line);color:var(--ink);font-size:13px;padding:4px 8px;border-radius:6px;white-space:nowrap;transform:translate(-50%,-130%)}
 details.tv summary{cursor:pointer;color:var(--mute);font-size:14px}
+.picker{display:flex;gap:8px;overflow-x:auto;padding:2px 0 12px;scrollbar-width:thin}
+.picker button{flex:0 0 auto;width:150px;padding:0;border:2px solid transparent;border-radius:8px;background:var(--card);color:var(--mute);font:600 13px/1.25 system-ui,sans-serif;cursor:pointer;overflow:hidden;text-align:left}
+.picker button img{display:block;width:100%;aspect-ratio:16/9;object-fit:cover}
+.picker button span{display:block;padding:6px 8px}
+.picker button:hover{color:var(--ink)}.picker button[aria-selected=true]{border-color:#ffa31a;color:var(--ink)}
+.grid2 video{width:100%;display:block;border-radius:8px;background:#000}
 .fpsrow{margin:0 0 22px}.fpsrow .ctl{margin-top:8px;border-radius:10px}.fpsrow h3{margin:0 0 8px}
 .fpsgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
 .fpsgrid figure{margin:0}.fpsgrid video{width:100%;display:block;border-radius:6px;background:#000}
@@ -609,6 +744,24 @@ JS = r'''
     else if(e.key==='['&&i>0){c.rate.selectedIndex=i-1;apply(c);}
     else if(e.key===']'&&i<o.length-1){c.rate.selectedIndex=i+1;apply(c);}
   });
+  // The scene picker swaps a scene's two videos into the one player.
+  const pl=document.getElementById('player');
+  if(pl&&clips.length){
+    const c=clips[0],sc=JSON.parse(pl.dataset.scenes),tabs=[...pl.querySelectorAll('.picker button')];
+    const pick=i=>{const s=sc[i];tabs.forEach((b,k)=>b.setAttribute('aria-selected',k===i));
+      pl.querySelector('.num').textContent=String(i+1).padStart(2,'0');
+      pl.querySelector('h3').textContent=s.title;pl.querySelector('.txt p').textContent=s.cap;
+      c.st.setAttribute('aria-label',s.title+': old filter on the left, new on the right; Split, Old and New below change the view');
+      c.period=s.period||0;
+      c.v.poster='media/'+s.id+'_old.jpg';c.f.poster='media/'+s.id+'_new.jpg';
+      c.v.src='media/'+s.id+'_old.mp4';c.f.src='media/'+s.id+'_new.mp4';
+      apply(c);ui(c);};
+    tabs.forEach((b,k)=>b.addEventListener('click',()=>pick(k)));
+    // Links elsewhere on the page can open a scene in the player.
+    document.querySelectorAll('a[data-scene]').forEach(a=>a.addEventListener('click',e=>{
+      const k=sc.findIndex(s=>s.id===a.dataset.scene);if(k<0)return;
+      e.preventDefault();pick(k);pl.scrollIntoView({behavior:'smooth',block:'start'});}));
+  }
 }
 '''
 
@@ -669,25 +822,35 @@ def column_bar_chart(rows, methods, caption, unit='', digits=1, label='', axis='
     return f'<figure class="chart"><div class="legend">{legend}</div>{"".join(out)}<div class="tip" hidden></div><figcaption>{caption} Hover a bar for its value.</figcaption></figure>'
 
 
+def html_attr(s):
+    return s.replace('&', '&amp;').replace("'", '&#39;').replace('<', '&lt;')
+
+
 def stage_html(force):
     media = OUT / 'media'
     media.mkdir(parents=True, exist_ok=True)
     for scene, frame, box, _ in SHEETS:
         make_sheet(scene, frame, box, media / f'gt_{scene}_{frame}.jpg')
+    make_spin_sheet(SPIN_SPEEDS[0], media / f'spin_{SPIN_SPEEDS[0]}.jpg')
+    spin_rows = ''
+    for deg in SPIN_SPEEDS:
+        vals = [spin_rmse(deg, cfg) for cfg, _, _ in SPIN_CONFIGS]
+        spin_rows += f'<tr><td>{deg}&deg; a frame</td>' + ''.join(f'<td{" class=best" if v == min(vals) else ""}>{v:.1f}</td>' for v in vals) + '</tr>'
 
-    scenes = '\n'.join(f'''<div class="scene{' hero' if i == 0 else ''}"><div class="txt"><span class="num">{i + 1:02d}</span><h3>{title}</h3><p>{cap}</p></div><div class="media">
-<div class="stage split"{f' data-period="{b - a + 1}"' if cid in LOOP_REPEAT else ''} role="img" aria-label="{title}: old filter on the left, new on the right; Split, Old and New below change the view"><video class="vo" src="media/{cid}_old.mp4" poster="media/{cid}_old.jpg" muted loop playsinline preload="auto"></video><video class="vn" src="media/{cid}_new.mp4" poster="media/{cid}_new.jpg" muted loop playsinline preload="auto"></video><i class="divider"></i><span class="badge bo">Old</span><span class="badge bn">New</span></div>
-<div class="ctl" role="group" aria-label="{title} playback"><button type="button" class="pp" aria-label="Pause">❚❚</button><button type="button" class="sb" aria-label="Back one frame">⏮</button><button type="button" class="sf" aria-label="Forward one frame">⏭</button><input type="range" class="scrub" min="0" max="0" step="1" value="0" aria-label="Frame"><span class="fr">0/0</span><select class="rate" aria-label="Speed"><option value="0.125">⅛×</option><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option></select><i class="sep"></i><span class="ab" role="group" aria-label="Filter shown"><button type="button" data-show="split" aria-pressed="true">Split</button><button type="button" data-show="old" aria-pressed="false">Old</button><button type="button" data-show="new" aria-pressed="false">New</button></span></div></div></div>'''
-                       for i, (cid, _, a, b, title, cap) in enumerate(SHOWCASE))
-    shutter_clips = '\n'.join(
-        f'<div class="fpsrow" data-rate="{rate}"><h3>{name}</h3><div class="fpsgrid">'
-        + ''.join(f'<figure><video src="media/{cid}.mp4" poster="media/{cid}.jpg" muted playsinline preload="auto"></video><figcaption>{label}</figcaption></figure>'
-                  for cid, sc, _, _, _, _, _, label in SHUTTER if sc == scene)
-        + '</div>'
-        + f'''<div class="ctl" role="group" aria-label="{name} playback"><button type="button" class="pp" aria-label="Pause">❚❚</button><button type="button" class="sb" aria-label="Back one frame">⏮</button><button type="button" class="sf" aria-label="Forward one frame">⏭</button><input type="range" class="scrub" min="0" max="119" step="1" value="0" aria-label="Frame"><span class="fr">1/120</span><select class="rate" aria-label="Speed">'''
-        + ''.join(f'<option value="{r}"{" selected" if r == rate else ""}>{t}</option>' for r, t in ((0.125, '⅛×'), (0.25, '¼×'), (0.5, '½×'), (1, '1×')))
-        + '</select></div></div>'
-        for scene, name, rate in SHUTTER_ROWS)
+
+    # One player, with a picker that swaps the scene's two videos into it: only one pair of
+    # videos is ever loaded.
+    for cid, *_ in SHOWCASE:
+        Image.open(media / f'{cid}_new.jpg').convert('RGB').resize((320, 180), Image.LANCZOS).save(media / f'{cid}_thumb.jpg', quality=80)
+    picks = [{'id': cid, 'title': title, 'cap': cap, 'period': (b - a + 1) if cid in LOOP_REPEAT else 0}
+             for cid, _, a, b, title, cap in SHOWCASE]
+    first = picks[0]
+    picker = ''.join(f'<button type="button" role="tab" aria-selected="{"true" if i == 0 else "false"}"><img src="media/{s["id"]}_thumb.jpg" alt="" loading="lazy"><span>{s["title"]}</span></button>'
+                     for i, s in enumerate(picks))
+    scenes = f'''<div class="scene hero" id="player" data-scenes='{html_attr(json.dumps(picks))}'><div class="txt"><span class="num">01</span><h3>{first["title"]}</h3><p>{first["cap"]}</p></div>
+<div class="picker" role="tablist" aria-label="Scene">{picker}</div>
+<div class="media"><div class="stage split"{f' data-period="{first["period"]}"' if first["period"] else ''} role="img" aria-label="{first["title"]}: old filter on the left, new on the right; Split, Old and New below change the view"><video class="vo" src="media/{first["id"]}_old.mp4" poster="media/{first["id"]}_old.jpg" muted loop playsinline preload="auto"></video><video class="vn" src="media/{first["id"]}_new.mp4" poster="media/{first["id"]}_new.jpg" muted loop playsinline preload="auto"></video><i class="divider"></i><span class="badge bo">Old</span><span class="badge bn">New</span></div>
+<div class="ctl" role="group" aria-label="Playback"><button type="button" class="pp" aria-label="Pause">❚❚</button><button type="button" class="sb" aria-label="Back one frame">⏮</button><button type="button" class="sf" aria-label="Forward one frame">⏭</button><input type="range" class="scrub" min="0" max="0" step="1" value="0" aria-label="Frame"><span class="fr">0/0</span><select class="rate" aria-label="Speed"><option value="0.125">⅛×</option><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option></select><i class="sep"></i><span class="ab" role="group" aria-label="Filter shown"><button type="button" data-show="split" aria-pressed="true">Split</button><button type="button" data-show="old" aria-pressed="false">Old</button><button type="button" data-show="new" aria-pressed="false">New</button></span></div></div></div>'''
 
     rows, groups = [], []
     for scene, title, frames, n in GROUND_TRUTH:
@@ -737,22 +900,18 @@ def stage_html(force):
 <body>
 <header>
 <h1>Bevy motion blur, old vs new</h1>
-<p class="lede">Bevy’s current motion blur can only smear a moving object inside its own outline. The new filter, a Guertin 2014 reconstruction filter with Unreal 5–style velocity scatter, blurs it out over whatever is behind it. Each scene below shows the old filter left of the divider and the new one right of it, on the same frames: drag the divider, or pick <b>Old</b> or <b>New</b> under a clip to see either whole and click it to flip. Each clip has its own scrubber, frame step and speed.</p>
-<nav><a href="#shutter">Shutter angle</a><a href="#accuracy">Error</a><a href="#perf">Performance</a><a href="#how">How it works</a><a href="#limits">Limits</a></nav>
+<p class="lede">Bevy’s current motion blur can only smear a moving object inside its own outline. The new filter, a Guertin 2014 reconstruction filter with Unreal 5–style velocity scatter, blurs it out over whatever is behind it. Pick a scene below: the player shows the old filter left of the divider and the new one right of it, on the same frames. Drag the divider, or pick <b>Old</b> or <b>New</b> under it to see either whole and click it to flip.</p>
+<nav><a href="#shutter">Shutter angle</a><a href="#accuracy">Error</a><a href="#spin">Spinning objects</a><a href="#perf">Performance</a><a href="#how">How it works</a><a href="#limits">Limits</a></nav>
 </header>
 <div class="show">
 {scenes}
 </div>
 <section>
-<p>Clips are 60 fps with a 360&deg; shutter, open for the whole of each frame, and play at real speed, rendered at 2560&times;1440 with MSAA and no TAA. The new filter is at its defaults: 8 samples, half resolution. Keys act on the clip in the middle of the window: <b>s</b> for split, <b>o</b>/<b>n</b> or <b>f</b> to flip, space to pause, &larr; &rarr; to step a frame, [ ] for speed.</p>
+<p>Clips are 60 fps with a 360&deg; shutter, open for the whole of each frame, and play at real speed, rendered at 2560&times;1440 with MSAA and no TAA. The new filter runs at 8 samples and half resolution, its defaults, with <code>velocity_history</code> on (see <a href="#spin">Spinning objects</a>). Keys act on the player: <b>s</b> for split, <b>o</b>/<b>n</b> or <b>f</b> to flip, space to pause, &larr; &rarr; to step a frame, [ ] for speed.</p>
 <h2 id="shutter">Shutter angle and frame rate</h2>
 <p>A camera’s shutter is open for part of each frame: a 180&deg; shutter for half of it. Film is shot at 24 fps with a 180&deg; shutter, which is where the familiar look of motion blur in movies comes from. Blur is how far things move while the shutter is open, so at the same shutter angle, doubling the frame rate halves the blur in each frame. Motion reads the same overall, with each frame sharper and twice as many of them. <code>shutter_angle</code> works the same way: it is the fraction of the frame the shutter is open, and the blur follows each frame’s own motion.</p>
-<p>Some engines instead keep blur the same length at any frame rate. Unreal Engine sizes it for 30 fps by default (<code>r.MotionBlur.TargetFPS</code>), so at 120 fps every frame is blurred as if the shutter stayed open for twice the frame’s own length (a 720&deg; shutter): fast motion smears. Each clip plays at its own frame rate, and each row’s clips loop together. On a 60&nbsp;Hz display the 120 fps clips show every other frame at 1×; at ½× or slower they show every frame.</p>
-</section>
-<div class="show fps">
-{shutter_clips}
-</div>
-<section>
+<p>Unreal Engine instead sizes blur for 30 fps by default (<code>r.MotionBlur.TargetFPS</code>), whatever the frame rate: at 120 fps every frame is blurred as if the shutter stayed open for twice the frame’s own length (a 720&deg; shutter). Below, the feet of the runner in the test scene over {SHUTTER_SPAN * 1000:.0f} ms, slowed down {round(round(SHUTTER_SPAN * 120) * SHUTTER_HOLD / SHUTTER_SPAN)}&times;. At 30 fps the two are the same. At 120 fps, Bevy’s blur covers a quarter as much motion, as each frame does, while the fixed blur keeps the 30 fps smear on four times as many frames.</p>
+<figure class="grid2"><video src="media/shutter.mp4" poster="media/shutter.jpg" controls loop muted playsinline preload="metadata"></video><figcaption>Left: Bevy with a 180&deg; shutter. Right: blur fixed at 30 fps. Top: 30 fps, each frame held while four 120 fps frames pass below.</figcaption></figure>
 <h2 id="accuracy">Error from ground truth</h2>
 <p>Ground truth is each frame rendered without blur at many instants across the shutter and averaged in HDR: what a camera would record. Scores are RMSE from it on a 0&ndash;255 display scale, over the pixels where either image differs from the unblurred frame, with the blur cap and bloom off. Lower is better. The new filter is shown at its default, half resolution; at full resolution its error is within 2 of that in every scene (see the table).</p>
 {accuracy_chart}
@@ -760,6 +919,15 @@ def stage_html(force):
 <thead><tr><th>Scene, frame</th><th>No blur</th><th>Old</th><th>New, half res (default)</th><th>New, full res</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table></div></details>
 {sheets}
+<h2 id="spin">Spinning objects</h2>
+<p>Motion vectors give where each pixel was a frame ago, not the path it took there, so the blur runs along the straight line between the two. On something turning quickly that line cuts across each arc: the rim of a spinning wheel smears outward into a polygon instead of staying round. With <code>velocity_history</code> on, the filter keeps each pixel’s motion from the frame before, measures how far its direction has turned since, and blurs along a curve that turns by as much. Velocity history is off by default.</p>
+<p>Below, a disc with a polar checker spins at a constant 24&deg; a frame, with a 360&deg; shutter; ground truth averages 32 instants across it, scored as above. The old filter can’t blur past the disc’s outline, so its rim stays sharp, and inside it the checker blurs into chevrons. The new filter blurs the rim, but in straight lines that leave the circle and throw bright streaks outward, and here it scores worse than the old filter. With velocity history the rim’s blur stays close to the circle and the checker’s blur bends with it, though some still spills outward past the rim at the bottom.</p>
+<figure><img src="media/spin_{SPIN_SPEEDS[0]}.jpg" alt="Ground truth, old filter, new filter and new filter with velocity history on the spinning disc, two by two." loading="lazy"><figcaption>Spinning disc at {SPIN_SPEEDS[0]}&deg; a frame, its lower right quarter. Scores are for the whole frame.</figcaption></figure>
+<div class="tw"><table>
+<thead><tr><th>Disc speed</th>{''.join(f'<th>{label}</th>' for _, label, _ in SPIN_CONFIGS)}</tr></thead>
+<tbody>{spin_rows}</tbody></table></div>
+<p>The <a href="#player" data-scene="wheel">spinning wheels</a> clip at the top shows the same on a car: its wheels spin up from still to 99&deg; a frame over 4 s, with the speed in the corner of each frame, so you can find where each filter gives out.</p>
+<p>It costs 0.1&ndash;0.3 ms a frame at 2560&times;1440 on the M5 MacBook Air, 15&ndash;40% of the blur’s own cost, most of it in storing and reading back the previous motion. Off, none of it is compiled in. In the scenes above, where little turns by more than a few degrees a frame, it changes the error by under 2%.</p>
 <h2 id="perf">Performance</h2>
 <p>GPU time of the whole blur per frame in milliseconds (lower is better), at 2560&times;1440 on two Macs at either end of Apple’s range: an M5 MacBook Air and an M4 Max. Each value is the median over 400 frames, taking the lowest of three runs. The new filter skips pixels with no motion nearby, so it gains the most when little of the screen moves, and it gains far more on the Air’s small GPU. On the M5 MacBook Air it is 1.5&ndash;2.7&times; faster than the old filter; on the M4 Max it is 1.0&ndash;1.7&times; faster, and with the whole screen moving (tracking the jet) the two cost about the same. The new filter is shown at its default, half resolution. Full resolution costs up to 55% more, the most when the whole screen moves, and on the M4 Max that makes it slower than the old filter there (see the table). On the M4 Max the test scene’s frame times spread by 35% or more within every run, so its numbers there are rough.</p>
 {perf_chart}
@@ -785,19 +953,21 @@ def stage_html(force):
 <p>A few details are less common. None is claimed as new, but each fixes something visible:</p>
 <ul>
 <li><b>Static detail survives half resolution.</b> A pixel that isn’t moving keeps its full-resolution colour; only the blur passing over it is upsampled, taken from static neighbours on the same surface. Upsampling the whole blurred colour, the usual approach, softens everything near motion.</li>
+<li><b>Slow parts keep their full blur.</b> A point blurred over a length of 2|v| covers each pixel along it for 1/(2|v|) of the exposure, but the samples are spread over the neighbourhood’s fastest blur. Weighting each sample in front by the ratio of the two keeps the coverage right for anything slower than the fastest motion nearby. Without it, the blur of a spinning propeller fades early everywhere but at the tips, which set the neighbourhood’s speed.</li>
 <li><b>Sweep test with an angle tolerance.</b> A sample only counts if its line of motion passes within a pixel, or a few degrees, of the pixel being shaded. The tolerance matters on turning objects: the fastest motion nearby can come from another part of the object and point a few degrees off, and without slack the blur ahead of a cornering car stops at its nose.</li>
 <li><b>Edges move with the object in front.</b> With MSAA, each pixel takes the motion of its nearest sample rather than sample 0, so a bright object’s edge no longer drags a one-pixel line of background along with it.</li>
 <li><b>Camera rotation and translation, separately.</b> Reprojecting each pixel’s depth with the previous frame’s camera separates camera motion from object motion, and reprojecting it again with only the previous rotation splits that into turning and moving. <code>camera_rotation_blur</code> and <code>camera_translation_blur</code> scale each, so a game can keep the streaks of flying forward while turning the view stays sharp, and moving objects blur either way. Unity and Unreal scale camera blur as a whole; with both at the default of 1.0 the path compiles out, so it costs nothing unless used.</li>
 </ul>
-<p>Passes: <b>prepare</b> (motion to blur radius, packed with depth; tile maxima), <b>scatter</b> (tile motion spread along its direction), <b>gather</b> (the reconstruction itself) and <b>smooth</b> (evens the samples into a streak and, at half resolution, fills in the full-resolution pixels). Options: <code>camera_rotation_blur</code>, <code>camera_translation_blur</code>, <code>half_resolution</code> (on by default), <code>samples</code> and <code>max_blur</code>. It runs on WebGPU and WebGL2.</p>
+<p>Passes: <b>prepare</b> (motion to blur radius, packed with depth; tile maxima), <b>scatter</b> (tile motion spread along its direction), <b>gather</b> (the reconstruction itself) and <b>smooth</b> (evens the samples into a streak and, at half resolution, fills in the full-resolution pixels). Options: <code>camera_rotation_blur</code>, <code>camera_translation_blur</code>, <code>half_resolution</code> (on by default), <code>velocity_history</code> (off by default), <code>samples</code> and <code>max_blur</code>. It runs on WebGPU and WebGL2.</p>
 <h2 id="limits">Limits</h2>
 <ul>
-<li>Motion vectors cover one frame and the blur follows a straight line, so motion that speeds up or turns within a frame, like a foot at the end of its swing, blurs to the wrong length.</li>
+<li>Motion vectors cover one frame. Without velocity history the blur follows a straight line; with it, a curve that turns at a constant rate. Neither follows motion that speeds up or slows down within a frame, like a foot at the end of its swing, which blurs to the wrong length.</li>
+<li>Each neighbourhood is blurred along a single direction, taken from its fastest motion. A fast-spinning propeller’s blades blur into slightly sheared bars rather than the clean fans the truth shows, even with velocity history.</li>
 <li>Anything hidden at the rendered instant, such as a tracer behind a pillar, has no pixels to blur.</li>
 <li>At 8 samples some grain remains where a fast object’s blur fades out; TAA only partly removes it there.</li>
 </ul>
 </section>
-<footer>Assets: Poly Haven textures and HDRIs (CC0); “Mig-23 MLD” by citizensnip and “Volkswagen I.D.R” by CassioFernandes (CC-BY 4.0, via Sketchfab); Soldier (Mixamo, via the three.js examples).</footer>
+<footer>Assets: Poly Haven textures and HDRIs (CC0); “Mig-23 MLD” by citizensnip “Volkswagen I.D.R” by CassioFernandes and “FREE 1975 Porsche 911 (930) Turbo” by Lionsharp Studios (CC-BY 4.0, via Sketchfab); Soldier (Mixamo, via the three.js examples).</footer>
 <script>{JS}
 // Chart tooltips.
 for(const fig of document.querySelectorAll('figure.chart')){{
@@ -808,30 +978,6 @@ for(const fig of document.querySelectorAll('figure.chart')){{
     h.addEventListener('pointerleave',()=>{{tip.hidden=true;}});
   }});
 }}
-// Frame rate rows: one set of controls drives all of a row's clips, which run on the clock of the
-// 120 fps clip: they start together, restart together once all have ended, and one more than
-// 0.1 s off is moved back in line. Steps and the scrubber move by 120ths of a second.
-for(const row of document.querySelectorAll('.fpsrow')){{
-  const vs=[...row.querySelectorAll('video')],m=vs[vs.length-2],ctl=row.querySelector('.ctl');
-  const pp=ctl.querySelector('.pp'),scrub=ctl.querySelector('.scrub'),fr=ctl.querySelector('.fr'),rate=ctl.querySelector('.rate');
-  let visible=false,paused=matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const N=120;
-  const show=()=>{{const f=Math.min(N-1,Math.floor(m.currentTime*N+1e-3));scrub.value=f;fr.textContent=(f+1)+'/'+N;}};
-  const apply=()=>{{const r=+rate.value;vs.forEach(v=>{{v.defaultPlaybackRate=r;v.playbackRate=r;}});
-    if(!paused&&visible){{if(vs.every(v=>v.ended))vs.forEach(v=>v.currentTime=0);vs.forEach(v=>{{if(!v.ended)v.play().catch(()=>{{}});}});}}else vs.forEach(v=>v.pause());
-    pp.textContent=paused?'▶':'❚❚';pp.setAttribute('aria-label',paused?'Play':'Pause');}};
-  const seek=f=>{{paused=true;apply();f=((f%N)+N)%N;vs.forEach(v=>v.currentTime=Math.min((f+0.5)/N,v.duration-1e-3||0));show();}};
-  vs.forEach(v=>v.addEventListener('ended',()=>{{if(vs.every(x=>x.ended)&&!paused&&visible){{vs.forEach(x=>x.currentTime=0);apply();}}}}));
-  setInterval(()=>{{if(visible&&!paused&&!m.paused&&!m.ended){{const t=m.currentTime;vs.forEach(v=>{{if(v!==m&&!v.ended&&!v.seeking&&Math.abs(v.currentTime-t)>0.1)v.currentTime=t;}});}}}},250);
-  const tick=()=>{{show();m.requestVideoFrameCallback(tick);}};if(m.requestVideoFrameCallback)m.requestVideoFrameCallback(tick);
-  ['seeked','timeupdate'].forEach(e=>m.addEventListener(e,show));
-  pp.addEventListener('click',()=>{{paused=!paused;apply();}});
-  ctl.querySelector('.sb').addEventListener('click',()=>seek(Math.floor(m.currentTime*N+1e-3)-1));
-  ctl.querySelector('.sf').addEventListener('click',()=>seek(Math.floor(m.currentTime*N+1e-3)+1));
-  scrub.addEventListener('input',()=>seek(+scrub.value));
-  rate.addEventListener('change',apply);
-  addEventListener('mbfocus',e=>{{visible=e.detail===row;apply();}});
-}}
 </script>
 </body>
 </html>
@@ -840,7 +986,7 @@ for(const row of document.querySelectorAll('.fpsrow')){{
     log(f'wrote {OUT / "index.html"}')
 
 
-STAGES = {'render': stage_render, 'shutter': stage_shutter, 'gt': stage_gt, 'score': stage_score, 'timing': stage_timing,
+STAGES = {'render': stage_render, 'shutter': stage_shutter, 'gt': stage_gt, 'score': stage_score, 'spin': stage_spin, 'timing': stage_timing,
           'encode': stage_encode, 'html': stage_html}
 
 if __name__ == '__main__':

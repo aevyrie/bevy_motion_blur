@@ -72,6 +72,10 @@ enum Scene {
     /// A disc with a polar checker spinning at a constant `MB_SPIN` degrees a frame (default 12),
     /// under an orthographic camera: shows whether blur follows arcs or runs off along chords.
     Disc,
+    /// A 1975 Porsche 911 accelerating from a standstill down a straight, filmed by a camera
+    /// tracking alongside it: over 4 s the wheels spin up from still to 99° a frame, to find
+    /// where blur on spinning wheels breaks down.
+    Wheel,
 }
 
 impl Scene {
@@ -88,6 +92,7 @@ impl Scene {
                 | Scene::ForestFly
                 | Scene::Run
                 | Scene::Reel
+                | Scene::Wheel
         )
     }
     fn night(self) -> bool {
@@ -129,6 +134,7 @@ fn main() {
         Ok("reel") => Scene::Reel,
         Ok("motion") => Scene::Motion,
         Ok("disc") => Scene::Disc,
+        Ok("wheel") => Scene::Wheel,
         _ if cfg!(target_arch = "wasm32") => Scene::Test,
         _ => Scene::Destruction,
     };
@@ -220,6 +226,7 @@ fn main() {
                 animate_projectiles
                     .run_if(|s: Res<Scene>| matches!(*s, Scene::Projectiles | Scene::Tracers)),
                 animate_turn.run_if(resource_equals(Scene::CarTurn)),
+                animate_roll.run_if(resource_equals(Scene::Wheel)),
                 animate_pan.run_if(resource_equals(Scene::Pan)),
                 animate_jet.run_if(|s: Res<Scene>| matches!(*s, Scene::Jet | Scene::JetTrack)),
                 animate_forest
@@ -228,7 +235,11 @@ fn main() {
                 (rig_wheels, spin_wheels).chain().run_if(|s: Res<Scene>| {
                     matches!(
                         *s,
-                        Scene::ForestChase | Scene::ForestFly | Scene::NightStreet | Scene::CarTurn
+                        Scene::ForestChase
+                            | Scene::ForestFly
+                            | Scene::NightStreet
+                            | Scene::CarTurn
+                            | Scene::Wheel
                     )
                 }),
                 animate_test.run_if(resource_equals(Scene::Test)),
@@ -1038,6 +1049,7 @@ fn scene_name(scene: &Scene) -> &'static str {
         Scene::Reel => "reel",
         Scene::Motion => "motion",
         Scene::Disc => "disc",
+        Scene::Wheel => "wheel",
     }
 }
 
@@ -1120,7 +1132,7 @@ fn setup_scene(
             );
         }
         // Only the scenes with something on the ground have one: the rest are just the sky.
-        if matches!(scene, Scene::ForestChase | Scene::ForestFly | Scene::CarTurn | Scene::Run) {
+        if matches!(scene, Scene::ForestChase | Scene::ForestFly | Scene::CarTurn | Scene::Run | Scene::Wheel) {
             spawn_forest_ground(
                 &mut commands,
                 &asset_server,
@@ -1160,6 +1172,17 @@ fn setup_scene(
                 &mut materials,
                 Vehicle::Car,
                 Mover::TurnCar,
+            );
+        }
+        Scene::Wheel => {
+            // The camera follows the car in `animate_roll`.
+            spawn_vehicle(
+                &mut commands,
+                &asset_server,
+                &mut meshes,
+                &mut materials,
+                Vehicle::Porsche,
+                Mover::Roll,
             );
         }
         Scene::Projectiles => {
@@ -1372,6 +1395,7 @@ fn spawn_forest_ground(
 enum Vehicle {
     Jet,
     Car,
+    Porsche,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -1382,6 +1406,8 @@ enum Mover {
     StreetCar(f32, f32, f32),
     /// The car going through a turn past a static camera.
     TurnCar,
+    /// The car accelerating down a straight, with the camera alongside.
+    Roll,
 }
 
 /// Spawns a vehicle as a parent entity facing -Z (Bevy forward), with the model centered on the
@@ -1400,6 +1426,9 @@ fn spawn_vehicle(
         Vehicle::Jet => ("eval_dl/mig23.glb", 3.8, Vec3::new(-4.152, 0.0, -0.770)),
         // VW I.D. R: 16.5 units long, centered at (0, 1.56, 0.90); real length 5.2 m.
         Vehicle::Car => ("eval_dl/idr.glb", 0.315, Vec3::new(0.0, 0.0, 0.903)),
+        // Porsche 911 (930): 4.76 units long, real length 4.29 m, but its wheels are oversized
+        // for it, so it is kept at unit scale. Centered between the axles, tires on the ground.
+        Vehicle::Porsche => ("eval_dl/porsche930.glb", 1.0, Vec3::new(0.0, -0.03, 0.31)),
     };
     let model = commands
         .spawn((
@@ -1456,6 +1485,7 @@ fn spawn_vehicle(
                 }
             }
         }
+        Vehicle::Porsche => {}
     }
     parent
 }
@@ -2060,11 +2090,34 @@ const WHEEL_RADIUS: f32 = 1.127;
 /// Model units to meters, as in `spawn_vehicle`.
 const CAR_SCALE: f32 = 0.315;
 
-/// Spins about `hub` (model units) with the distance its vehicle has travelled.
+/// Spins about `hub` (in its parent's space) with the distance its vehicle has travelled.
 #[derive(Component)]
 struct Wheel {
     hub: Vec3,
+    /// Rolling radius, in meters.
+    radius: f32,
+    /// The node's own transform, which spinning is applied on top of.
+    base: Transform,
+    /// Turn about Y, at the hub, that straightens a wheel modelled steered.
+    straighten: f32,
 }
+
+impl Wheel {
+    fn idr(hub: Vec3) -> Self {
+        Wheel { hub, radius: WHEEL_RADIUS * CAR_SCALE, base: Transform::IDENTITY, straighten: 0.0 }
+    }
+}
+
+/// The Porsche's wheel nodes, each with its hub in the parent node's space, measured from the
+/// tires: (name, hub, straightening turn). The front wheels are modelled steered 18.5°.
+const PORSCHE_WHEELS: [(&str, Vec3, f32); 4] = [
+    ("Circle.038_1", Vec3::new(-1.087, 0.5572, -1.2086), 0.0),
+    ("Circle.050_51", Vec3::new(1.087, 0.5572, -1.2085), 0.0),
+    ("Circle.037_2", Vec3::new(-1.0602, 0.5572, 1.9592), 0.3237),
+    ("Circle.051_37", Vec3::new(1.0602, 0.5572, 1.9872), 0.3237),
+];
+/// The Porsche's tire radius in meters: 0.595 parent units, under the model's 0.8125 scale.
+const PORSCHE_WHEEL_RADIUS: f32 = 0.4834;
 
 #[derive(Component)]
 struct WheelsRigged;
@@ -2079,24 +2132,41 @@ fn rig_wheels(
     mut pending: Local<Vec<Entity>>,
     added: Query<(Entity, &Name), Added<Name>>,
     nodes: Query<(&Name, Option<&Children>), Without<WheelsRigged>>,
+    transforms: Query<&Transform>,
     mesh_entities: Query<(&Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
 ) {
     pending.extend(
         added
             .iter()
-            .filter(|(_, n)| matches!(n.as_str(), "wheel_R" | "wheel_L" | "idr_body"))
+            .filter(|(_, n)| {
+                matches!(n.as_str(), "wheel_R" | "wheel_L" | "idr_body" | "Plane.015_62")
+                    || PORSCHE_WHEELS.iter().any(|w| w.0 == n.as_str())
+            })
             .map(|(e, _)| e),
     );
     pending.retain(|&entity| {
         let Ok((name, children)) = nodes.get(entity) else {
             return false;
         };
+        if let Some(&(_, hub, straighten)) = PORSCHE_WHEELS.iter().find(|w| w.0 == name.as_str()) {
+            let base = transforms.get(entity).copied().unwrap_or_default();
+            commands.entity(entity).insert((
+                WheelsRigged,
+                Wheel { hub, radius: PORSCHE_WHEEL_RADIUS, base, straighten },
+            ));
+            return false;
+        }
         match name.as_str() {
+            // The Porsche's ground plane, which would cut through the bottom of its tires.
+            "Plane.015_62" => {
+                commands.entity(entity).insert((WheelsRigged, Visibility::Hidden));
+                false
+            }
             "wheel_R" | "wheel_L" => {
                 let side = if name.as_str() == "wheel_R" { 1.0 } else { -1.0 };
                 commands.entity(entity).insert((
                     WheelsRigged,
-                    Wheel { hub: WHEEL_HUB_FRONT * Vec3::new(side, 1.0, 1.0) },
+                    Wheel::idr(WHEEL_HUB_FRONT * Vec3::new(side, 1.0, 1.0)),
                 ));
                 false
             }
@@ -2122,7 +2192,7 @@ fn rig_wheels(
                 commands.entity(entity).insert(WheelsRigged).with_children(|c| {
                     for (side, handle) in [(-1.0, left), (1.0, right)] {
                         let hub = Vec3::new(WHEEL_HUB_FRONT.x * side, WHEEL_HUB_FRONT.y, WHEEL_HUB_REAR_Z);
-                        c.spawn((Mesh3d(handle), MeshMaterial3d(material.clone()), Wheel { hub }));
+                        c.spawn((Mesh3d(handle), MeshMaterial3d(material.clone()), Wheel::idr(hub)));
                     }
                 });
                 false
@@ -2177,19 +2247,24 @@ fn spin_wheels(
             Mover::ForestCar => FOREST_CAR_SPEED * clock.t().rem_euclid(7.0),
             Mover::StreetCar(_, speed, _) => speed.abs() * clock.t(),
             Mover::TurnCar => TURN_SPEED * clock.t(),
+            Mover::Roll => roll_distance(clock.t()),
             Mover::Jet => continue,
         };
         // The model faces +Z, so rolling forward turns the wheels about +X. In the turn the front
         // wheels steer left, towards the model's +X.
-        let angle = distance / (WHEEL_RADIUS * CAR_SCALE);
+        let angle = distance / wheel.radius;
         let steer = if matches!(mover, Mover::TurnCar) && wheel.hub.z > 0.0 {
             TURN_STEER
         } else {
             0.0
         };
+        let turn = Quat::from_rotation_y(steer)
+            * Quat::from_rotation_x(angle)
+            * Quat::from_rotation_y(wheel.straighten);
         *transform = Transform::from_translation(wheel.hub)
-            * Transform::from_rotation(Quat::from_rotation_y(steer) * Quat::from_rotation_x(angle))
-            * Transform::from_translation(-wheel.hub);
+            * Transform::from_rotation(turn)
+            * Transform::from_translation(-wheel.hub)
+            * wheel.base;
     }
 }
 
@@ -2217,6 +2292,39 @@ fn animate_turn(clock: Res<Clock>, movers: Query<(&mut Transform, &Mover)>) {
             *transform = Transform::from_translation(position).looking_to(heading, Vec3::Y);
         }
     }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Wheel
+// -------------------------------------------------------------------------------------------------
+
+/// The car's acceleration down the straight, in m/s²: far more than a real car, so that one
+/// 4 s clip covers the whole range. From a standstill at t = 0 it reaches 50 m/s at t = 4 s, when
+/// its wheels turn 99° a frame at 60 fps.
+const ROLL_ACCEL: f32 = 12.5;
+/// Where the car starts on the straight, along X.
+const ROLL_START: f32 = -200.0;
+
+/// Distance travelled down the straight at scene time `t`.
+fn roll_distance(t: f32) -> f32 {
+    let t = t.max(0.0);
+    0.5 * ROLL_ACCEL * t * t
+}
+
+fn animate_roll(
+    clock: Res<Clock>,
+    movers: Query<(&mut Transform, &Mover), Without<Camera3d>>,
+    camera: Single<&mut Transform, With<Camera3d>>,
+) {
+    let x = ROLL_START + roll_distance(clock.t());
+    for (mut transform, mover) in movers {
+        if let Mover::Roll = mover {
+            *transform = Transform::from_xyz(x, 0.0, 0.0).looking_to(Vec3::X, Vec3::Y);
+        }
+    }
+    // Low, alongside and a little ahead, looking back at the side of the car.
+    *camera.into_inner() = Transform::from_xyz(x + 1.2, 0.75, 4.4)
+        .looking_at(Vec3::new(x + 0.2, 0.5, 0.0), Vec3::Y);
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -2694,8 +2802,9 @@ enum Graphic {
     Slide(f32, f32, f32, f32),
     /// A ball bouncing across the screen, offset in time.
     Bounce(f32),
-    /// One of a ring of dots rotating around a center: center, radius, angle, speed.
-    Orbit(Vec3, f32, f32, f32),
+    /// One quadrant of a disc spinning about its center, which spins up from rest and back down
+    /// like the propeller, but faster: center and the quadrant's starting angle.
+    Quadrant(Vec3, f32),
     /// A square that grows in, turns and shrinks away, on a loop.
     Sting(Vec3),
     /// Turns about its own center at a constant rate, in radians per second.
@@ -2829,17 +2938,17 @@ fn spawn_motion_graphics(
         Transform::default(),
         Graphic::Bounce(0.0),
     ));
-    // A ring of dots, turning.
-    let dot = meshes.add(Circle::new(0.18));
-    let ring = Vec3::new(4.8, 1.4, 0.0);
-    for k in 0..12 {
+    // A disc in four quadrants of alternating colour, spinning: unlike the propeller's thin
+    // blades it is solid out to its rim, so blur that runs along straight lines instead of arcs
+    // shows as the colours smearing past each other and out over the rim.
+    let quadrant = meshes.add(CircularSector::new(1.6, PI / 4.0).mesh().resolution(64));
+    let disc = Vec3::new(4.8, 1.4, 0.0);
+    for k in 0..4 {
         commands.spawn((
-            Mesh3d(dot.clone()),
-            MeshMaterial3d(if k % 3 == 0 { amber.clone() } else { teal.clone() }),
-            Transform::default(),
-            // Turns by a whole number of quarter turns (the colour pattern repeats every quarter)
-            // in MOTION_LOOP.
-            Graphic::Orbit(ring, 1.6, k as f32 * TAU / 12.0, -15.0 * PI / 8.0),
+            Mesh3d(quadrant.clone()),
+            MeshMaterial3d(if k % 2 == 0 { amber.clone() } else { teal.clone() }),
+            Transform::from_translation(disc),
+            Graphic::Quadrant(disc, k as f32 * PI / 2.0),
         ));
     }
     // A logo sting.
@@ -2894,9 +3003,14 @@ fn animate_motion_graphics(clock: Res<Clock>, mut shapes: Query<(&Graphic, &mut 
                 let y = -4.5 + 0.45 + 7.0 * 4.0 * hop * (1.0 - hop);
                 Transform::from_xyz(x, y, 0.3)
             }
-            Graphic::Orbit(center, radius, angle, speed) => {
-                let a = angle + speed * t;
-                Transform::from_translation(center + radius * Vec3::new(ops::cos(a), ops::sin(a), 0.0))
+            Graphic::Quadrant(center, angle) => {
+                // As the propeller, but backwards and half as fast again: 12 half turns per
+                // MOTION_LOOP, so the pattern (which repeats every half turn) ends where it began.
+                // At its peak it turns 18° a frame at 60 fps.
+                const PEAK: f32 = -6.0 * PI;
+                let w = 4.0 * PI / MOTION_LOOP;
+                let a = angle + PEAK * (t / 2.0 - ops::sin(w * t) / (2.0 * w));
+                Transform::from_translation(center).with_rotation(Quat::from_rotation_z(a))
             }
             Graphic::Sting(at) => {
                 // Twice per MOTION_LOOP: eases in from nothing over a quarter of the cycle,
