@@ -1428,7 +1428,7 @@ fn spawn_vehicle(
         Vehicle::Car => ("eval_dl/idr.glb", 0.315, Vec3::new(0.0, 0.0, 0.903)),
         // Porsche 911 (930): 4.76 units long, real length 4.29 m, but its wheels are oversized
         // for it, so it is kept at unit scale. Centered between the axles, tires on the ground.
-        Vehicle::Porsche => ("eval_dl/porsche930.glb", 1.0, Vec3::new(0.0, -0.03, 0.31)),
+        Vehicle::Porsche => ("eval_dl/porsche930_lod.glb", 1.0, Vec3::new(0.0, -0.03, 0.31)),
     };
     let model = commands
         .spawn((
