@@ -200,7 +200,17 @@ fn main() {
     let motion_blur_plugin = ReconstructionMotionBlurPlugin {
         shader_path: Some("eval_dl/motion_blur.wesl".into()),
     };
-    app.add_plugins((default_plugins, motion_blur_plugin)) // TEMP-MB-TIMING (was DefaultPlugins)
+    app.add_plugins((default_plugins, motion_blur_plugin)); // TEMP-MB-TIMING (was DefaultPlugins)
+    // Native runs share the GPU through the machine's queue: compile and load outside it, then
+    // render in its slots. Exclusive for timing, whose numbers are wrong with anything else on the
+    // GPU; shared for renders.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let queue = gpuq::bevy::GpuqPlugin::default()
+            .name(format!("motion blur eval {}", std::env::var("MB_SCENE").unwrap_or_default()));
+        app.add_plugins(if std::env::var("MB_GPU_TIMING").is_ok() { queue } else { queue.shared() });
+    }
+    app
         .insert_resource(scene)
         .insert_resource(Impl::from_env())
         .insert_resource(Clock {
@@ -298,8 +308,8 @@ struct Clock {
     /// Frame and wall-clock time when everything finished loading.
     loaded: Option<(u32, bevy::platform::time::Instant)>,
     frame: u32,
-    /// With `MB_SPARSE`, the scene frames to render, in order: each captured frame and the frame
-    /// before it (for motion vectors). Animation is a function of time, so the frames in between
+    /// With `MB_SPARSE`, the scene frames to render, in order: each captured frame and the three
+    /// frames before it (for motion vectors, and the velocity history's last two). Animation is a function of time, so the frames in between
     /// can be skipped.
     schedule: Option<Vec<u32>>,
     /// Runs of consecutive captured frames that animation time is anchored to.
@@ -334,7 +344,7 @@ fn sparse_schedule() -> Option<Vec<u32>> {
     shots.dedup();
     let mut schedule: Vec<u32> = Vec::new();
     for f in shots {
-        for g in f.saturating_sub(2)..=f {
+        for g in f.saturating_sub(3)..=f {
             if schedule.last().is_none_or(|&l| g > l) {
                 schedule.push(g);
             }
@@ -412,6 +422,7 @@ fn shot_runs() -> Vec<(u32, u32, f32)> {
 }
 
 fn tick_clock(
+    #[cfg(not(target_arch = "wasm32"))] queue: Option<Res<gpuq::bevy::Gpuq>>,
     mut clock: ResMut<Clock>,
     frame: Res<bevy::diagnostic::FrameCount>,
     asset_server: Res<AssetServer>,
@@ -453,10 +464,22 @@ fn tick_clock(
         if worlds && images_done && frame.0 > 10 {
             clock.loaded = Some((frame.0, bevy::platform::time::Instant::now()));
         }
-    } else if let Some((f, at)) = clock.loaded
-        && frame.0 > f + 60
-        && at.elapsed().as_secs_f32() > 4.0
-    {
+    } else if let Some((f, at)) = clock.loaded {
+        // With the GPU queue, start once it says every pipeline is compiled; otherwise, after giving
+        // them a while to.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(queue) = &queue
+            && queue.enabled()
+        {
+            if queue.is_ready() && frame.0 > f + 2 {
+                clock.start = Some(frame.0);
+                info!("scene clock started at frame {}", frame.0);
+            }
+            return;
+        }
+        if frame.0 <= f + 60 || at.elapsed().as_secs_f32() <= 4.0 {
+            return;
+        }
         clock.start = Some(frame.0);
         info!("scene clock started at frame {}", frame.0);
     }
@@ -2806,8 +2829,9 @@ enum Graphic {
     Quadrant(Vec3, f32),
     /// A square that grows in, turns and shrinks away, on a loop.
     Sting(Vec3),
-    /// Turns about its own center at a constant rate, in radians per second.
-    Turn(Vec3, f32),
+    /// Turns about its own center at a constant rate, in radians per second, in a plane tilted
+    /// away from the camera about the horizontal by the last value, in radians.
+    Turn(Vec3, f32, f32),
 }
 
 /// A disc with a polar checker (16 sectors by 6 rings) and one thin red spoke, spinning at a
@@ -2818,6 +2842,9 @@ fn spawn_disc(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
 ) {
+    // `MB_TILT`: degrees the disc leans back from facing the camera, so that it is seen as an
+    // ellipse, as a wheel is from off to the side.
+    let tilt = std::env::var("MB_TILT").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0).to_radians();
     use bevy::asset::RenderAssetUsages;
     use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
     const N: u32 = 1024;
@@ -2855,7 +2882,8 @@ fn spawn_disc(
             unlit: true,
             ..default()
         })),
-        Transform::from_xyz(0.0, 0.0, -1.0),
+        // Behind the disc however far it is tilted.
+        Transform::from_xyz(0.0, 0.0, -1.0 - 3.8 * ops::sin(tilt.abs())),
     ));
     let degrees: f32 = std::env::var("MB_SPIN").ok().and_then(|v| v.parse().ok()).unwrap_or(12.0);
     let center = Vec3::new(0.0, 0.0, 0.0);
@@ -2867,7 +2895,7 @@ fn spawn_disc(
             ..default()
         })),
         Transform::from_translation(center),
-        Graphic::Turn(center, degrees.to_radians() * 60.0),
+        Graphic::Turn(center, degrees.to_radians() * 60.0, tilt),
     ));
 }
 
@@ -2967,9 +2995,8 @@ fn animate_motion_graphics(clock: Res<Clock>, mut shapes: Query<(&Graphic, &mut 
     let t = clock.t();
     for (graphic, mut transform) in &mut shapes {
         *transform = match *graphic {
-            Graphic::Turn(center, speed) => {
-                Transform::from_translation(center).with_rotation(Quat::from_rotation_z(speed * t))
-            }
+            Graphic::Turn(center, speed, tilt) => Transform::from_translation(center)
+                .with_rotation(Quat::from_rotation_x(tilt) * Quat::from_rotation_z(speed * t)),
             Graphic::Spin(hub, angle) => {
                 // Blades are capsules along y; push each out from the hub along its own axis.
                 // Spins up from rest to PEAK and back down twice per MOTION_LOOP: the speed goes

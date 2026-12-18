@@ -1256,6 +1256,7 @@ name = "bevy_mb_reconstruction"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "gpuq",
  "wasm-bindgen",
  "wgpu",
 ]
@@ -2947,6 +2948,14 @@ dependencies = [
  "presser",
  "thiserror 2.0.21",
  "windows",
+]
+
+[[package]]
+name = "gpuq"
+version = "0.1.0"
+dependencies = [
+ "bevy",
+ "libc",
 ]
 
 [[package]]

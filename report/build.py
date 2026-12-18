@@ -187,8 +187,10 @@ def write_stamp(d, key):
 
 
 def run_eval(d, env, last_file=None, timeout=900):
-    """Runs the eval headless in `d`. It exits by itself once its last shot is on disk; with
-    `last_file`, a watchdog stops it if it is still running 15 s after that file last changed."""
+    """Runs the eval headless in `d`. It queues for the machine's GPU itself (gpuq): it compiles
+    and loads outside the queue, then renders in shared slots, or exclusive ones for timing
+    (`MB_GPU_TIMING`). It exits by itself once its last shot is on disk; with `last_file`, a
+    watchdog stops it if it is still running 15 s after that file last changed."""
     d.mkdir(parents=True, exist_ok=True)
     full_env = {**os.environ, 'MB_HEADLESS': '1', 'BEVY_ASSET_ROOT': str(CRATE), **env}
     with open(d / 'run.log', 'w') as logf:

@@ -16,6 +16,14 @@ bevy = { git = "https://github.com/aevyrie/bevy", branch = "motion-blur-eval-bas
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 wgpu = "30.0.2"
 
+# The machine's GPU queue: the eval compiles and loads outside it, then renders in its slots.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+gpuq = { path = "/Users/aevyrie/code/gpuq", features = ["bevy"] }
+
+# gpuq depends on Bevy from crates.io, which does not have this version: point it at this Bevy.
+[patch.crates-io]
+bevy = { git = "https://github.com/aevyrie/bevy", branch = "motion-blur-eval-base" }
+
 # The web demo's HTML controls call into the example. Same version as Bevy's.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen = "0.2.130"
