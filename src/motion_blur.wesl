@@ -229,6 +229,13 @@ fn prepare_pixel(coords: vec2<i32>, screen_size: vec2<f32>) -> vec4<f32> {
     return vec4(velocity, linear_depth, curvature);
 }
 
+/// Whether a texel of the velocity history is on the surface at `linear_depth`, and moved far
+/// enough to have a direction.
+@if(VELOCITY_HISTORY)
+fn same_surface(last: vec4<f32>, linear_depth: f32) -> bool {
+    return abs(last.z - linear_depth) <= 0.02 * linear_depth && dot(last.xy, last.xy) >= 0.25;
+}
+
 /// The direction of the motion at the rendered instant, from the motion over the frame that ended
 /// there. A motion vector is the chord from where a point was a frame ago to where it is now, so
 /// it points along the motion of half a frame ago: blurred about the rendered position, the
@@ -244,12 +251,34 @@ fn centered_motion(coords: vec2<i32>, motion: vec2<f32>, linear_depth: f32) -> v
     if any(source < vec2(0)) || any(source >= size) {
         return vec3(motion, 0.0);
     }
-    let last = textureLoad(history, source, 0);
+    if dot(motion, motion) < 0.25 {
+        return vec3(motion, 0.0);
+    }
     // Only from the same surface: not where this point was hidden, or the history is unset. And
     // only for motion long enough to have a direction.
-    if abs(last.z - linear_depth) > 0.02 * linear_depth
-        || dot(motion, motion) < 0.25 || dot(last.xy, last.xy) < 0.25 {
-        return vec3(motion, 0.0);
+    var last = textureLoad(history, source, 0);
+    if !same_surface(last, linear_depth) {
+        // At an object's silhouette, where it moves fastest, the point can land just outside its
+        // outline a frame ago, on whatever was behind it. Take a neighbor on the same surface
+        // instead: falling back to the unturned motion there, with no curvature, would give the
+        // fastest pixels of a tile a direction half a turn off, which then spreads to every tile
+        // their blur reaches.
+        var found = false;
+        for (var i = 0; i < 8; i++) {
+            let offsets = array<vec2<i32>, 8>(
+                vec2(1, 0), vec2(-1, 0), vec2(0, 1), vec2(0, -1),
+                vec2(1, 1), vec2(-1, 1), vec2(1, -1), vec2(-1, -1),
+            );
+            let neighbor = clamp(source + offsets[i], vec2(0), size - 1);
+            let candidate = textureLoad(history, neighbor, 0);
+            if !found && same_surface(candidate, linear_depth) {
+                last = candidate;
+                found = true;
+            }
+        }
+        if !found {
+            return vec3(motion, 0.0);
+        }
     }
     // Half the turn, at most 15 degrees, so that a bad match can't do much.
     let turn = atan2(last.x * motion.y - last.y * motion.x, dot(last.xy, motion));
