@@ -2377,6 +2377,15 @@ struct TestMover {
     velocity: Vec3,
 }
 
+/// Spins in the `test` scene: rotation is `base` turned about its own z axis by `rate` radians a
+/// second, all at `at`.
+#[derive(Component)]
+struct TestSpinner {
+    at: Vec3,
+    base: Quat,
+    rate: f32,
+}
+
 fn spawn_test(
     commands: &mut Commands,
     asset_server: &AssetServer,
@@ -2413,6 +2422,9 @@ fn spawn_test(
         (Vec3::new(0.8, 6.0, 0.8), Vec3::new(0.0, 1.5, 0.0), Vec3::X * 20.0, Color::srgb(1.0, 0.55, 0.1), Vec2::new(1.0, 6.0)),
         (Vec3::splat(0.5), Vec3::new(-0.6, 0.8, 1.5), Vec3::X * -8.0, Color::srgb(1.0, 0.2, 0.8), Vec2::splat(1.0)),
         (Vec3::new(0.25, 6.0, 0.25), Vec3::new(0.15, 1.5, 2.0), Vec3::ZERO, Color::srgb(0.95, 0.95, 0.95), Vec2::new(1.0, 12.0)),
+        // A box flying straight at the camera, off to the side: its blur spreads out from the
+        // center of the view, as when zooming in.
+        (Vec3::splat(0.7), Vec3::new(2.6, 0.6, -2.0), Vec3::Z * 10.0, Color::srgb(0.95, 0.85, 0.2), Vec2::splat(2.0)),
     ];
     for (size, at, velocity, color, scale) in objects {
         commands.spawn((
@@ -2420,6 +2432,60 @@ fn spawn_test(
             MeshMaterial3d(material(color, scale)),
             Transform::from_translation(at),
             TestMover { start: at, velocity },
+        ));
+    }
+    // Two spinners, their rates in turn per captured frame at the default MB_TIMESCALE of 4 (so a
+    // quarter of that per 60 fps frame of scene time). A three-bladed propeller facing the camera,
+    // at 60 degrees a frame, whose blades should blur into fans that stay inside their circle.
+    let blade = meshes.add(Cuboid::new(0.18, 0.85, 0.05).mesh().build().translated_by(Vec3::Y * 0.5));
+    let blade_material = material(Color::srgb(0.95, 0.3, 0.25), Vec2::ZERO);
+    let hub = Vec3::new(2.9, 2.9, 0.0);
+    for k in 0..3 {
+        commands.spawn((
+            Mesh3d(blade.clone()),
+            MeshMaterial3d(blade_material.clone()),
+            Transform::from_translation(hub),
+            TestSpinner { at: hub, base: Quat::from_rotation_z(k as f32 * TAU / 3.0), rate: PI / 3.0 * 60.0 / 4.0 },
+        ));
+    }
+    // A wheel turned 55 degrees away from the camera, as a car's wheel is seen from ahead of it,
+    // at 75 degrees a frame. It is patterned like the quadrant disc of the `motion`
+    // scene, so whether the blur follows the right ellipses shows: quadrants of alternating colour,
+    // which should blur into smooth gradients, a ring near the rim, which should stay crisp, and a
+    // ring of dots inside it, which should blur together into a band.
+    let wheel_at = Vec3::new(-3.0, 2.8, -1.0);
+    let wheel = commands
+        .spawn((
+            Transform::from_translation(wheel_at),
+            Visibility::default(),
+            TestSpinner { at: wheel_at, base: Quat::from_rotation_y(55f32.to_radians()), rate: 75f32.to_radians() * 60.0 / 4.0 },
+        ))
+        .id();
+    let quadrant = meshes.add(CircularSector::new(0.8, PI / 4.0).mesh().resolution(64));
+    let colors = [material(Color::srgb(0.95, 0.7, 0.15), Vec2::ZERO), material(Color::srgb(0.2, 0.75, 0.65), Vec2::ZERO)];
+    for k in 0..4 {
+        commands.spawn((
+            Mesh3d(quadrant.clone()),
+            MeshMaterial3d(colors[k % 2].clone()),
+            Transform::from_rotation(Quat::from_rotation_z(k as f32 * PI / 2.0)),
+            ChildOf(wheel),
+        ));
+    }
+    commands.spawn((
+        Mesh3d(meshes.add(Annulus::new(0.66, 0.73).mesh().resolution(96))),
+        MeshMaterial3d(material(Color::srgb(0.95, 0.95, 0.95), Vec2::ZERO)),
+        Transform::from_xyz(0.0, 0.0, 0.01),
+        ChildOf(wheel),
+    ));
+    let dot = meshes.add(Circle::new(0.055));
+    let dot_material = material(Color::srgb(0.9, 0.2, 0.2), Vec2::ZERO);
+    for k in 0..12 {
+        let angle = k as f32 * TAU / 12.0;
+        commands.spawn((
+            Mesh3d(dot.clone()),
+            MeshMaterial3d(dot_material.clone()),
+            Transform::from_xyz(0.52 * ops::cos(angle), 0.52 * ops::sin(angle), 0.01),
+            ChildOf(wheel),
         ));
     }
     // A runner (Mixamo's Soldier, from the three.js examples) on an in-place run loop: the legs
@@ -2494,7 +2560,11 @@ fn animate_test_runner(
     }
 }
 
-fn animate_test(clock: Res<Clock>, mut movers: Query<(&TestMover, &mut Transform)>) {
+fn animate_test(
+    clock: Res<Clock>,
+    mut movers: Query<(&TestMover, &mut Transform), Without<TestSpinner>>,
+    mut spinners: Query<(&TestSpinner, &mut Transform), Without<TestMover>>,
+) {
     // Everything is at its spawn position at t = 1 (frame 60). Movers wrap around within 16 m of
     // it, so they keep crossing the frame.
     let t = clock.t() - 1.0;
@@ -2502,6 +2572,11 @@ fn animate_test(clock: Res<Clock>, mut movers: Query<(&TestMover, &mut Transform
     for (mover, mut transform) in &mut movers {
         let offset = (mover.velocity * t + SPAN / 2.0).rem_euclid(Vec3::splat(SPAN)) - SPAN / 2.0;
         transform.translation = mover.start + offset;
+    }
+    for (spinner, mut transform) in &mut spinners {
+        // Wrapped to whole turns, so the angle stays precise however long the clock runs.
+        let angle = (spinner.rate * t).rem_euclid(TAU);
+        *transform = Transform::from_translation(spinner.at).with_rotation(spinner.base * Quat::from_rotation_z(angle));
     }
 }
 

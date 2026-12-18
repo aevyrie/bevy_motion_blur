@@ -32,6 +32,7 @@ CONFIGS = {
     'old': {'MB_IMPL': 'old'},
     'new': {'MB_IMPL': 'new', 'MB_HALFRES': '1'},
     'full': {'MB_IMPL': 'new'},
+    'history': {'MB_IMPL': 'new', 'MB_HALFRES': '1', 'MB_HISTORY': '1'},
 }
 
 # The showcase: every clip is 30 fps with a 360 degree shutter, open the whole frame. Scene time
@@ -113,7 +114,7 @@ GROUND_TRUTH = [
     ('jet_track', 'Tracking the jet', [60], 64),
 ]
 # Score runs per configuration: the new filter's noise depends on the frame, so average a few.
-SCORE_RUNS = {'old': 1, 'new': 2, 'full': 2}
+SCORE_RUNS = {'old': 1, 'new': 2, 'full': 2, 'history': 2}
 # Comparison sheets: (eval scene, frame, crop x0 y0 x1 y1, caption).
 SHEETS = [
     ('tracers', 60, (700, 240, 1860, 940),
@@ -159,7 +160,7 @@ _inputs = None
 # to any scene. Bump a scene's entry when its code in the eval changes, and EVAL_EPOCH when code
 # every scene shares does (capture, clock, lighting, the camera).
 EVAL_EPOCH = 1
-SCENE_EPOCH = {'motion': 3, 'wheel': 2}
+SCENE_EPOCH = {'motion': 3, 'wheel': 2, 'test': 3}
 
 
 def render_key(env):
@@ -351,7 +352,8 @@ def stage_shutter(force):
 def stage_gt(force):
     for scene, _, frames, n in GROUND_TRUTH:
         d = CACHE / 'gt' / scene
-        key = json.dumps([scene, frames, n, GT_ENV], sort_keys=True)
+        # Keyed on the scene too, so that changing it renders its ground truth again.
+        key = json.dumps([scene, frames, n, GT_ENV], sort_keys=True) + f' e{EVAL_EPOCH} s{SCENE_EPOCH.get(scene, 1)}'
         if not force and stamp_ok(d, key):
             continue
         shutil.rmtree(d, ignore_errors=True)
