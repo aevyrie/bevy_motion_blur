@@ -16,6 +16,8 @@
 //    largest velocity that reaches each tile. Unlike the classic fixed 3x3 "NeighborMax" pass,
 //    this lets blur travel further than a single tile, and only dilates in the direction an object
 //    actually moves. This is the "velocity scatter" approach used by Unreal Engine 5.
+//    `cross_scatter_fragment` then scatters the same quads again, keeping instead the largest
+//    velocity that sampling along the first one would miss, because it moves across it.
 // 3. `gather`: the per-pixel reconstruction filter from Guertin, McGuire and Nowrouzezahrai,
 //    "A Fast and Stable Feature-Aware Motion Blur Filter" (HPG 2014), which builds on McGuire et
 //    al., "A Reconstruction Filter for Plausible Motion Blur" (I3D 2012). Samples are split
@@ -33,9 +35,6 @@ import bevy_render::view::View;
 
 // Must match `TILE_SIZE` in `mod.rs`.
 const TILE_SIZE: i32 = 16;
-// Depth stored for pixels with nothing rendered (e.g. the sky), which are infinitely far away.
-// This is close to the largest finite `f16`.
-const FAR_DEPTH: f32 = 65000.0;
 
 // Parameters from Guertin et al. 2014, section 5. `{N, r, τ, η, γ, φ}`.
 // γ: velocity magnitude (pixels) above which a pixel's own velocity fully determines the center
@@ -51,6 +50,9 @@ const SOFT_DEPTH_EXTENT: f32 = 0.05;
 // of the dominant neighborhood speed, in nearly the same direction.
 const FAST_PATH_SPEED_RATIO: f32 = 0.9;
 const FAST_PATH_MIN_COS: f32 = 0.98;
+// How far, in pixels, a velocity's blur must stray from the line of the dominant velocity through
+// its tile for the cross scatter to keep it: samples along that line would miss it.
+const CROSS_MIN_OFFSET: f32 = 8.0;
 /// The radius, in full resolution pixels, of the filter that fills in the pixels skipped by the
 /// half resolution gather.
 // TEMP-MB: quarter resolution (one pixel of every 4x4 block) for measuring only.
@@ -102,6 +104,9 @@ struct PreviousViewUniforms {
 // textures.
 @group(0) @binding(4) var depth: texture_depth_2d;
 @group(0) @binding(5) var neighbor_max_velocity: texture_2d<f32>;
+// The largest velocity that reaches each tile across `neighbor_max_velocity`, from
+// `cross_scatter_fragment`.
+@group(0) @binding(19) var cross_neighbor_max_velocity: texture_2d<f32>;
 @group(0) @binding(6) var<uniform> view: View;
 // xy: blur velocity in pixels, z: linear depth.
 @group(0) @binding(7) var prepared: texture_2d<f32>;
@@ -112,13 +117,6 @@ struct PreviousViewUniforms {
 @group(0) @binding(15) var history: texture_2d<f32>;
 @if(VELOCITY_HISTORY)
 @group(0) @binding(16) var history_output: texture_storage_2d<rgba16float, write>;
-// The shape of each pixel's path beyond its velocity and curvature, packed with `pack2x16float`:
-// how far its bend leans along the motion (x), and the angle it turns through over the blur (y).
-// See `Path`.
-@if(VELOCITY_HISTORY)
-@group(0) @binding(17) var path_output: texture_storage_2d<r32uint, write>;
-@if(CURVED_MOTION)
-@group(0) @binding(18) var path_shape: texture_2d<u32>;
 @if(COMPUTE_PREPARE)
 @group(0) @binding(11) var tile_max_output: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(12) var half_resolution_blur: texture_2d<f32>;
@@ -131,11 +129,37 @@ struct PreviousViewUniforms {
 // Pass 1: Prepare, per pixel
 // -------------------------------------------------------------------------------------------------
 
-fn to_linear_depth(ndc_depth: f32) -> f32 {
+fn unclamped_linear_depth(ndc_depth: f32) -> f32 {
     // Only the z and w rows of the inverse projection matter for a point on the view axis.
     let z = view.view_from_clip[2].z * ndc_depth + view.view_from_clip[3].z;
     let w = view.view_from_clip[2].w * ndc_depth + view.view_from_clip[3].w;
-    return min(-z / max(w, 1e-30), FAR_DEPTH);
+    return -z / max(w, 1e-30);
+}
+
+// Depths are kept in `f16` textures, which hold numbers up to 65504 to three significant figures.
+// Every comparison of depths is relative, so they are stored in units that put the near plane at
+// the smallest `f16` with full precision: everything up to a billion times as far as the near
+// plane keeps it. Farther, and where nothing is rendered, like the sky, depth is that limit. An
+// orthographic camera's near plane can be at the camera or behind it, but its far plane is finite:
+// there, the far plane is put at half the largest `f16`.
+fn depth_scale() -> f32 {
+    let near = unclamped_linear_depth(1.0);
+    if near > 0.0 {
+        return exp2(-14.0) / near;
+    }
+    return 32768.0 / unclamped_linear_depth(0.0);
+}
+
+fn encode_depth(linear_depth: f32) -> f32 {
+    return linear_depth * depth_scale();
+}
+
+fn decode_depth(stored: f32) -> f32 {
+    return stored / depth_scale();
+}
+
+fn to_linear_depth(ndc_depth: f32) -> f32 {
+    return min(unclamped_linear_depth(ndc_depth), 65504.0 / depth_scale());
 }
 
 /// Packs a pixel's velocity in pixels (xy) and linear depth (z).
@@ -226,8 +250,14 @@ fn prepare_pixel(coords: vec2<i32>, screen_size: vec2<f32>) -> vec4<f32> {
     @if(VELOCITY_HISTORY) {
         let last = last_motion(coords, motion, linear_depth, screen_size);
         // The fourth channel keeps how deep the point was a frame before, for the next frame's
-        // circle through three of its positions. Zero where that is unknown.
-        textureStore(history_output, coords, vec4(motion, linear_depth, select(0.0, last.z, last_found(last))));
+        // circle through three of its positions. Zero where that is unknown, and negative where
+        // something in front hid it.
+        // Kept at half resolution, from one pixel of each 2x2 block: motion and depth hardly change
+        // within one, and at an outline the lookup searches the texels around.
+        if all((coords & vec2(1)) == vec2(0)) {
+            let previous = select(min(last.z, 0.0), last.z, last_found(last));
+            textureStore(history_output, coords / 2, vec4(motion, encode_depth(linear_depth), encode_depth(previous)));
+        }
         var path = turning_path(coords, motion, linear_depth, last, half_exposure, screen_size);
         let len = length(path.a);
         if len > max_len {
@@ -235,36 +265,66 @@ fn prepare_pixel(coords: vec2<i32>, screen_size: vec2<f32>) -> vec4<f32> {
             path.a *= max_len / len;
             path.b *= max_len / len;
         }
+        // The gather follows each path as a circular arc of this curvature, its bend at the
+        // rendered instant. On a wheel seen at a slant, whose points sweep ellipses on screen, that
+        // differs from the ellipse only toward the ends of a long blur, and keeping the rest of its
+        // shape would take another full resolution texture.
         let a_length = length(path.a);
-        var along = 0.0;
         if a_length > 1e-3 {
             curvature = (path.a.x * path.b.y - path.a.y * path.b.x) / (a_length * a_length * a_length);
-            along = dot(path.b, path.a) / a_length;
         }
-        textureStore(path_output, coords, vec4(pack2x16float(vec2(along, path.theta)), 0u, 0u, 0u));
-        return vec4(path.a, linear_depth, curvature);
+        return vec4(path.a, encode_depth(linear_depth), curvature);
     }
     var velocity = motion * half_exposure;
     let speed = length(velocity);
     if speed > max_len {
         velocity *= max_len / speed;
     }
-    return vec4(velocity, linear_depth, curvature);
+    return vec4(velocity, encode_depth(linear_depth), curvature);
+}
+
+/// The linear depth rendered at `coords` this frame, of the sample closest to the camera.
+@if(VELOCITY_HISTORY)
+fn linear_depth_at(coords: vec2<i32>) -> f32 {
+    var ndc_depth = 0.0;
+    @if(MULTISAMPLED) {
+        for (var i = 0; i < i32(textureNumSamples(depth)); i++) {
+            ndc_depth = max(ndc_depth, textureLoad(depth, coords, i).x);
+        }
+    }
+    @if(!MULTISAMPLED) {
+        let depth_size = vec2<f32>(textureDimensions(depth));
+        ndc_depth = textureSampleLevel(depth, depth_sampler, (vec2<f32>(coords) + 0.5) / depth_size, 0);
+    }
+    return to_linear_depth(ndc_depth);
 }
 
 /// Whether a texel of the velocity history is on the surface at `linear_depth`, and moved far
-/// enough to have a direction.
+/// enough to have a direction. `now` is the depth rendered where the texel is, this frame.
 @if(VELOCITY_HISTORY)
-fn same_surface(last: vec4<f32>, linear_depth: f32, reach: f32, speed: f32) -> bool {
+fn same_surface(last: vec4<f32>, linear_depth: f32, source: vec2<i32>, reach: f32, speed: f32) -> bool {
     let depth_change = abs(last.z - linear_depth);
     let last_speed = length(last.xy);
     // Farther in depth only for a point that moved at a similar speed: that is what tells a point
     // turning toward the camera from whatever else is near it, like the ground passing under a
     // tire, where the tire barely moves. Loosely: on a circle seen at 70 degrees, the speed on
-    // screen varies threefold around it.
-    let turning_toward = depth_change <= 0.02 * linear_depth + reach
-        && last_speed > 0.3 * speed && last_speed < 3.3 * speed;
-    return (depth_change <= 0.02 * linear_depth || turning_toward) && last_speed >= 0.5;
+    // screen varies threefold around it. And not where the texel is in front of what is rendered
+    // there now: a wheel or a tire turns within its own outline, so its points move but its
+    // surface stays put, while something that passed in front of it a frame ago has moved on,
+    // uncovering the wheel behind it. Taken as the wheel's past, its motion would bend the blur of the wheel
+    // along the path of whatever passed in front of it.
+    let tolerance = 0.02 * linear_depth;
+    if last_speed < 0.5 {
+        return false;
+    }
+    if depth_change <= tolerance {
+        return true;
+    }
+    if depth_change > tolerance + reach || last_speed <= 0.3 * speed || last_speed >= 3.3 * speed {
+        return false;
+    }
+    // Only now, for the few points this far off in depth, is what is rendered there read.
+    return linear_depth_at(source) - last.z <= tolerance;
 }
 
 /// The direction of the motion at the rendered instant, from the motion over the frame that ended
@@ -279,14 +339,20 @@ fn last_found(last: vec4<f32>) -> bool {
     return last.z > 0.0;
 }
 
+/// A texel of the velocity history, with its depths in view space units.
+@if(VELOCITY_HISTORY)
+fn load_history(texel: vec2<i32>) -> vec4<f32> {
+    let stored = textureLoad(history, texel, 0);
+    return vec4(stored.xy, decode_depth(stored.z), decode_depth(stored.w));
+}
+
 /// The history texel where this pixel's point was a frame ago: its motion over that frame (xy),
 /// its depth then (z), and its depth a frame before that (w). All zero if there is none.
 @if(VELOCITY_HISTORY)
 fn last_motion(coords: vec2<i32>, motion: vec2<f32>, linear_depth: f32, screen_size: vec2<f32>) -> vec4<f32> {
     // Where the point was a frame ago.
     let source = vec2<i32>(floor(vec2<f32>(coords) + 0.5 - motion));
-    let size = vec2<i32>(textureDimensions(history));
-    if any(source < vec2(0)) || any(source >= size) {
+    if any(source < vec2(0)) || any(vec2<f32>(source) >= screen_size) {
         return vec4(0.0);
     }
     if dot(motion, motion) < 0.25 {
@@ -302,8 +368,10 @@ fn last_motion(coords: vec2<i32>, motion: vec2<f32>, linear_depth: f32, screen_s
     // screen's height.
     let w = view.clip_from_view[2].w * -linear_depth + view.clip_from_view[3].w;
     let reach = 4.0 * length(motion) * 2.0 * w / (view.clip_from_view[1].y * screen_size.y);
-    var last = textureLoad(history, source, 0);
-    if !same_surface(last, linear_depth, reach, length(motion)) {
+    let size = vec2<i32>(textureDimensions(history));
+    let texel = min(source / 2, size - 1);
+    var last = load_history(texel);
+    if !same_surface(last, linear_depth, source, reach, length(motion)) {
         // At an object's silhouette, where it moves fastest, the point can land just outside its
         // outline a frame ago, on whatever was behind it. Take a neighbor on the same surface
         // instead: falling back to the unturned motion there, with no curvature, would give the
@@ -315,15 +383,19 @@ fn last_motion(coords: vec2<i32>, motion: vec2<f32>, linear_depth: f32, screen_s
                 vec2(1, 0), vec2(-1, 0), vec2(0, 1), vec2(0, -1),
                 vec2(1, 1), vec2(-1, 1), vec2(1, -1), vec2(-1, -1),
             );
-            let neighbor = clamp(source + offsets[i], vec2(0), size - 1);
-            let candidate = textureLoad(history, neighbor, 0);
-            if !found && same_surface(candidate, linear_depth, reach, length(motion)) {
+            let neighbor = clamp(texel + offsets[i], vec2(0), size - 1);
+            let candidate = load_history(neighbor);
+            if same_surface(candidate, linear_depth, source, reach, length(motion)) {
                 last = candidate;
                 found = true;
+                break;
             }
         }
         if !found {
-            return vec4(0.0);
+            // Hidden by something in front a frame ago: `z` says so, for the turn of the surface
+            // around it to stand in for its history.
+            let hidden = last.z > 0.0 && last.z < linear_depth - 0.02 * linear_depth;
+            return vec4(0.0, 0.0, select(0.0, -1.0, hidden), 0.0);
         }
     }
     return last;
@@ -410,7 +482,7 @@ fn turning_path(
     let flat_path = Path(a, vec2(-a.y, a.x) * (centered.z * a_length), centered.z * a_length);
     // Something turning by under a degree over the blur is as good as straight, and most moving
     // pixels are: skip the circle for them.
-    if last_found(last) && last.w > 0.0 && linear_depth < 0.5 * FAR_DEPTH && abs(flat_path.theta) > 0.02 {
+    if last_found(last) && last.w > 0.0 && abs(flat_path.theta) > 0.02 {
         let p0 = view_position(pixel, linear_depth, screen_size);
         let p1 = view_position(pixel - motion, last.z, screen_size);
         let p2 = view_position(pixel - motion - last.xy, last.w, screen_size);
@@ -430,7 +502,7 @@ fn turning_path(
             let turn_before = atan2(dot(cross(r2, r1), axis), dot(r2, r1));
             let ratio = turn_before / max(turn, 1e-6);
             let theta = turn * half_exposure;
-            if ratio > 0.67 && ratio < 1.5 && theta > 1e-3 {
+            if ratio > 0.8 && ratio < 1.25 && theta > 1e-3 {
                 let side = cross(axis, r0);
                 let ahead = screen_position(center + r0 * cos(theta) + side * sin(theta), screen_size);
                 let behind = screen_position(center + r0 * cos(theta) - side * sin(theta), screen_size);
@@ -455,7 +527,151 @@ fn turning_path(
             }
         }
     }
+    // Where something that passed in front of this surface has just uncovered it, and with it the
+    // last two positions of this point, the turn of the surface around it. Not where the history
+    // is missing for other reasons: a wheel spinning too fast for its motion vectors to follow
+    // loses it every frame, and its turn from them would be wrong.
+    let uncovered = last.z < 0.0 || (last_found(last) && last.w < 0.0);
+    if uncovered {
+        let local = plane_turn_path(coords, linear_depth, half_exposure, screen_size);
+        if local.weight > 0.0 {
+            // From the unscaled motion vectors: scaled like this pixel's motion.
+            let raw_length = length(raw_motion(coords, screen_size));
+            let path = local.path;
+            let scale = length(motion) / max(raw_length, 1e-6);
+            let chord = length(motion) * half_exposure;
+            let speed = length(path.a) * scale;
+            if speed > 0.3 * chord && speed < 3.3 * chord && dot(path.a, motion) > 0.0 {
+                let t = local.weight;
+                return Path(
+                    mix(flat_path.a, path.a * scale, t),
+                    mix(flat_path.b, path.b * scale, t),
+                    mix(flat_path.theta, path.theta, t),
+                );
+            }
+        }
+    }
     return flat_path;
+}
+
+/// A pixel's motion vector over the last frame, in pixels, before any camera blur scaling.
+@if(VELOCITY_HISTORY)
+fn raw_motion(coords: vec2<i32>, screen_size: vec2<f32>) -> vec2<f32> {
+    return clamp(textureLoad(motion_vectors, coords, 0).rg * screen_size, vec2(-1e6), vec2(1e6));
+}
+
+/// A path, and how much to trust it over the straight motion, from 0 to 1.
+struct TurnPath {
+    path: Path,
+    weight: f32,
+}
+
+/// A neighbor of `coords` on the same surface, `step` pixels to one side or else the other:
+/// its offset in pixels, or zero if neither is.
+@if(VELOCITY_HISTORY)
+fn surface_neighbor(coords: vec2<i32>, step: vec2<i32>, linear_depth: f32, screen_size: vec2<f32>) -> vec2<i32> {
+    let size = vec2<i32>(screen_size);
+    let tolerance = 0.02 * linear_depth;
+    for (var side = 1; side >= -1; side -= 2) {
+        let q = coords + step * side;
+        if all(q >= vec2(0)) && all(q < size) && abs(linear_depth_at(q) - linear_depth) <= tolerance {
+            return step * side;
+        }
+    }
+    return vec2(0);
+}
+
+/// Where the ray through `pixel` meets the plane through `origin` with normal `normal`, in view
+/// space.
+@if(VELOCITY_HISTORY)
+fn on_plane(pixel: vec2<f32>, origin: vec3<f32>, normal: vec3<f32>, screen_size: vec2<f32>) -> vec3<f32> {
+    let near = view_position(pixel, 1.0, screen_size);
+    let along = view_position(pixel, 2.0, screen_size) - near;
+    return near + along * (dot(normal, origin - near) / dot(normal, along));
+}
+
+/// The path of a point on a surface that turns within its own plane, like a wheel or a disc, from
+/// this frame alone: for where the velocity history is from something else, like a wheel just
+/// uncovered by something that passed in front of it. The surface's plane comes from the depths
+/// around the pixel; where the pixel and two neighbors were a frame ago, from their motion vectors,
+/// back onto that plane; and how far the surface turned, from how the line to each neighbor turned.
+/// `theta` is zero where the motion is not such a turn.
+@if(VELOCITY_HISTORY)
+fn plane_turn_path(coords: vec2<i32>, linear_depth: f32, half_exposure: f32, screen_size: vec2<f32>) -> TurnPath {
+    let none = Path(vec2(0.0), vec2(0.0), 0.0);
+    let step_x = surface_neighbor(coords, vec2(2, 0), linear_depth, screen_size);
+    let step_y = surface_neighbor(coords, vec2(0, 2), linear_depth, screen_size);
+    if all(step_x == vec2(0)) || all(step_y == vec2(0)) {
+        return TurnPath(none, 0.0);
+    }
+    let pixel = vec2<f32>(coords) + 0.5;
+    let qx = coords + step_x;
+    let qy = coords + step_y;
+    let p0 = view_position(pixel, linear_depth, screen_size);
+    let px = view_position(vec2<f32>(qx) + 0.5, linear_depth_at(qx), screen_size);
+    let py = view_position(vec2<f32>(qy) + 0.5, linear_depth_at(qy), screen_size);
+    let normal = normalize(cross(px - p0, py - p0));
+    // Where each was a frame ago, on the same plane.
+    let raw = raw_motion(coords, screen_size);
+    let q0 = on_plane(pixel - raw, p0, normal, screen_size);
+    let qxp = on_plane(vec2<f32>(qx) + 0.5 - raw_motion(qx, screen_size), p0, normal, screen_size);
+    let qyp = on_plane(vec2<f32>(qy) + 0.5 - raw_motion(qy, screen_size), p0, normal, screen_size);
+    // The turn from then to now, about the normal, measured on both neighbors: a surface turning
+    // in its plane turns both by as much, and keeps their distances.
+    let ex = px - p0;
+    let ex_before = qxp - q0;
+    let ey = py - p0;
+    let ey_before = qyp - q0;
+    let turn_x = atan2(dot(cross(ex_before, ex), normal), dot(ex_before, ex));
+    let turn_y = atan2(dot(cross(ey_before, ey), normal), dot(ey_before, ey));
+    let stretch_x = length(ex_before) / length(ex);
+    let stretch_y = length(ey_before) / length(ey);
+    let turn = 0.5 * (turn_x + turn_y);
+    // How far the two neighbors are from moving as one rigid surface turning in its plane. The
+    // turn is trusted in full while they agree to within the noise of half float motion vectors,
+    // and blends into the straight motion as they disagree more.
+    let mismatch = max(abs(turn_x - turn_y), max(abs(stretch_x - 1.0), abs(stretch_y - 1.0)));
+    let weight = 1.0 - smoothstep(0.05, 0.1, mismatch);
+    if weight <= 0.0 {
+        return TurnPath(none, 0.0);
+    }
+    // In the plane, as complex numbers about the turn's center: the point moved by
+    // `d = (1 - e^(-i turn)) r` over the frame, and is `(e^(i phi) - 1) r` from where it is now
+    // after a further turn by `phi`. So it is `d sin(phi / 2) / sin(turn / 2) e^(i (phi + turn) / 2)`
+    // away, which needs no center, and is `d phi / turn` for a small turn: the straight motion.
+    let u = normalize(ex);
+    let w = cross(normal, u);
+    let d = vec2(dot(p0 - q0, u), dot(p0 - q0, w));
+    let theta = abs(turn) * half_exposure;
+    var ends: array<vec2<f32>, 2>;
+    for (var i = 0; i < 2; i++) {
+        let side = select(-1.0, 1.0, i == 0) * half_exposure;
+        let phi = side * turn;
+        let k = side * sinc(0.5 * phi) / sinc(0.5 * turn);
+        let spin = 0.5 * (phi + turn);
+        let offset = k * vec2(cos(spin) * d.x - sin(spin) * d.y, sin(spin) * d.x + cos(spin) * d.y);
+        let point = screen_position(p0 + u * offset.x + w * offset.y, screen_size);
+        if point.z <= 0.0 {
+            return TurnPath(none, 0.0);
+        }
+        ends[i] = point.xy;
+    }
+    // `a sin(theta s) / theta + b (1 - cos(theta s)) / theta^2` through both ends, in forms that
+    // stay finite as `theta` goes to zero.
+    let half_turn = 0.5 * theta;
+    return TurnPath(
+        Path(
+            (ends[0] - ends[1]) * (0.5 / sinc(theta)),
+            (ends[0] + ends[1] - 2.0 * pixel) * (1.0 / (sinc(half_turn) * sinc(half_turn))),
+            theta,
+        ),
+        weight,
+    );
+}
+
+/// `sin(x) / x`, and 1 at zero.
+fn sinc(x: f32) -> f32 {
+    return select(sin(x) / x, 1.0 - x * x / 6.0, abs(x) < 1e-3);
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -625,8 +841,8 @@ fn scatter_vertex(@builtin(vertex_index) vertex_index: u32) -> ScatterOutput {
     return out;
 }
 
-@fragment
-fn scatter_fragment(in: ScatterOutput) -> @location(0) vec4<f32> {
+/// The velocity that a scattered tile carries to the tile it covers.
+fn scattered_velocity(in: ScatterOutput) -> vec2<f32> {
     var velocity = in.velocity;
     @if(CURVED_MOTION) {
         // A turning path's direction changes along it: point the velocity along the path where it
@@ -637,6 +853,29 @@ fn scatter_fragment(in: ScatterOutput) -> @location(0) vec4<f32> {
         let c = cos(turn);
         let s = sin(turn);
         velocity = vec2(c * velocity.x - s * velocity.y, s * velocity.x + c * velocity.y);
+    }
+    return velocity;
+}
+
+@fragment
+fn scatter_fragment(in: ScatterOutput) -> @location(0) vec4<f32> {
+    return vec4(scattered_velocity(in), in.curvature, 1.0);
+}
+
+/// Samples follow the dominant velocity of their neighborhood, so the blur of anything moving
+/// across it there is missed: a propeller next to a faster pillar keeps a hard edge where the
+/// pillar's velocity takes over the background beside it, and its blur appears again only out of
+/// the pillar's reach. This keeps, for each tile, the largest velocity whose blur strays from the
+/// dominant velocity's line through it, as the second direction for pixels there that do not move
+/// themselves.
+@fragment
+fn cross_scatter_fragment(in: ScatterOutput) -> @location(0) vec4<f32> {
+    let velocity = scattered_velocity(in);
+    let dominant = textureLoad(neighbor_max_velocity, vec2<i32>(in.position.xy), 0).xy;
+    let dominant_length = length(dominant);
+    let offset = abs(dominant.x * velocity.y - dominant.y * velocity.x) / max(dominant_length, 1e-6);
+    if dominant_length >= 0.5 && offset < CROSS_MIN_OFFSET {
+        discard;
     }
     return vec4(velocity, in.curvature, 1.0);
 }
@@ -656,6 +895,18 @@ fn reaches(t: f32, radius: f32) -> f32 {
 /// scale of the scene.
 fn depth_in_front(a: f32, b: f32) -> f32 {
     return clamp(0.5 + (a - b) / (SOFT_DEPTH_EXTENT * min(a, b)), 0.0, 1.0);
+}
+
+/// How many samples the gather takes for a neighborhood whose fastest blur is `v_max_length`
+/// pixels long: at most one pair per pixel of blur, always an even count so that samples are split
+/// evenly between the two directions. But at least four in each direction: each direction's
+/// samples estimate how much of the pixel something in front covers, and from fewer than four
+/// that comes in steps of a third or more. Outside the silhouette of something moving slowly,
+/// where the blur is only a few pixels long, neighboring pixels would then land on different
+/// steps, and the edge would break up into hairs that the smoothing pass draws out along the blur.
+fn gather_sample_count(v_max_length: f32) -> u32 {
+    let max_samples = max(2u * settings.samples, 2u);
+    return min(max_samples, max(8u, 2u * u32(ceil(v_max_length * 0.5))));
 }
 
 /// Picks the dilated velocity tile for this pixel. Near a tile border, the neighboring tile across
@@ -764,20 +1015,11 @@ fn along_path(direction: vec2<f32>, distance: f32, curvature: f32) -> vec2<f32> 
     return (direction * sin(a) + vec2(-direction.y, direction.x) * (1.0 - cos(a))) / curvature;
 }
 
-/// A pixel's `Path`, from its prepared velocity and curvature, and with the curved motion, the
-/// rest of its shape.
-fn load_path(q: vec2<i32>, velocity: vec2<f32>, curvature: f32) -> Path {
+/// A pixel's `Path`, from its prepared velocity and curvature: a circular arc.
+fn arc_path(velocity: vec2<f32>, curvature: f32) -> Path {
     let len = length(velocity);
-    var along = 0.0;
-    var theta = curvature * len;
-    @if(CURVED_MOTION) {
-        let shape = unpack2x16float(textureLoad(path_shape, q, 0).x);
-        along = shape.x;
-        theta = shape.y;
-    }
     let direction = velocity / max(len, 1e-6);
-    let b = direction * along + vec2(-direction.y, direction.x) * (curvature * len * len);
-    return Path(velocity, b, theta);
+    return Path(velocity, vec2(-direction.y, direction.x) * (curvature * len * len), curvature * len);
 }
 
 /// The point at `s` (-1 to 1) along a `Path`.
@@ -842,7 +1084,8 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let noise = noise_pair.x;
     let tile_noise = noise_pair.y;
 
-    let neighborhood = textureLoad(neighbor_max_velocity, jittered_tile(p, tile_noise), 0);
+    let tile = jittered_tile(p, tile_noise);
+    let neighborhood = textureLoad(neighbor_max_velocity, tile, 0);
     let v_max = neighborhood.xy;
     // Curvatures are only known with the velocity history: without it, sample along straight lines.
     var curvature_n = 0.0;
@@ -863,10 +1106,7 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4(center_color.rgb, gather_alpha(p, center_color.a));
     }
 
-    // Take at most one sample pair per pixel of blur, always an even count so that samples are
-    // split evenly between the two directions.
-    let max_samples = max(2u * settings.samples, 2u);
-    let sample_count = min(max_samples, max(2u, 2u * u32(ceil(v_max_length * 0.5))));
+    let sample_count = gather_sample_count(v_max_length);
     let n = f32(sample_count);
     // Each direction's samples are stratified: one sample in each of `n / 2` equal intervals of
     // the blur, at a random offset within it. Unlike evenly spaced samples with a small shared
@@ -893,29 +1133,36 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     // Choose the second sampling direction, `w_c` (Guertin et al. 2014, section 4.1). This is the
-    // pixel's own velocity direction, falling back to the direction perpendicular to the dominant
-    // velocity when the pixel is nearly static, so that half of the samples explore a direction
-    // the dominant velocity would otherwise hide.
+    // pixel's own velocity direction. A nearly static pixel takes instead the largest velocity
+    // nearby that moves across the dominant one, whose blur the samples along the dominant
+    // velocity would miss; with none, the direction perpendicular to the dominant velocity, so that
+    // half of the samples explore a direction the dominant velocity would otherwise hide.
     let center = textureLoad(prepared, p, 0);
-    var curvature_c = 0.0;
-    @if(CURVED_MOTION) {
-        curvature_c = center.w;
-    }
     let w_n = v_max / v_max_length;
     let v_c = center.xy;
     let v_c_length = max(length(v_c), 0.5);
-    var w_p = vec2(-w_n.y, w_n.x);
+    let center_moving = clamp((v_c_length - 0.5) / CENTER_DIRECTION_THRESHOLD, 0.0, 1.0);
+    let across = textureLoad(cross_neighbor_max_velocity, tile, 0);
+    let across_length = length(across.xy);
+    let has_across = across_length >= 0.5;
+    var w_p = select(vec2(-w_n.y, w_n.x), across.xy / max(across_length, 1e-6), has_across);
+    var curvature_c = 0.0;
+    @if(CURVED_MOTION) {
+        curvature_c = select(select(0.0, across.z, has_across), center.w, center_moving > 0.5);
+    }
     if dot(w_p, v_c) < 0.0 {
         w_p = -w_p;
+        curvature_c = select(-curvature_c, curvature_c, center_moving > 0.5);
     }
-    let center_moving = clamp((v_c_length - 0.5) / CENTER_DIRECTION_THRESHOLD, 0.0, 1.0);
     let w_c = normalize(mix(w_p, v_c / v_c_length, center_moving));
     // Samples along the center direction cover the center pixel's own blur, so they spread over its
     // own velocity rather than the neighborhood's. Spread over the dominant velocity, few of them
     // would land within the center's reach next to a much faster object, and the background there
-    // would stay sharp. A nearly static pixel keeps the full spread to explore the perpendicular.
-    let center_extent = mix(v_max_length, min(v_c_length, v_max_length), center_moving);
-    let center_path = load_path(p, center.xy, curvature_c);
+    // would stay sharp. A nearly static pixel spreads them over the velocity across, or the full
+    // dominant velocity to explore the perpendicular.
+    let static_extent = select(v_max_length, across_length, has_across);
+    let center_extent = mix(static_extent, min(v_c_length, v_max_length), center_moving);
+    let center_path = arc_path(center.xy, curvature_c);
     // Samples along a moving center follow its own path, ellipse and all.
     let follow_center = center_moving >= 1.0;
 
@@ -978,8 +1225,11 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         // small weight, and its brightness turns that into a visible smear perpendicular to its
         // motion. Instead, measure how far the center lies from the line the sample sweeps along.
         let sample_path = Path(v_s, vec2(-v_s.y, v_s.x) * (curvature_s * length(v_s)), curvature_s * length(v_s));
+        // A curved path follows the sample's actual motion, so it needs none of the slack that a
+        // straight one does for a car's motion turning a few degrees off its neighbor's.
+        let slack = select(0.1, 0.02, abs(curvature_s) > 1e-4);
         let w_b = saturate(2.0 - path_distance(sample_path, vec2<f32>(p - sample_coords))
-            / (1.0 + 0.1 * sample_distance));
+            / (1.0 + slack * sample_distance));
 
         // A sample in front counts if its own blur reaches the center pixel. A sample behind counts
         // if the center pixel's blur reaches it, revealing the background behind the center.
@@ -1095,8 +1345,7 @@ fn upsample(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         // averaging them over one step integrates the blur between the samples instead.
         let v_max = textureLoad(neighbor_max_velocity, min(p / TILE_SIZE, tile_count - 1), 0).xy;
         let v_max_length = length(v_max);
-        let max_samples = max(2u * settings.samples, 2u);
-        let n = f32(min(max_samples, max(2u, 2u * u32(ceil(v_max_length * 0.5)))));
+        let n = f32(gather_sample_count(v_max_length));
         // The width of one stratum of the gather's samples along the dominant velocity.
         let sample_step = 4.0 * v_max_length / n;
         if sample_step < 1.5 {
@@ -1234,8 +1483,7 @@ fn upsample(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             // another surface, and is skipped.
             let v_max = textureLoad(neighbor_max_velocity, min(p / TILE_SIZE, tile_count - 1), 0).xy;
             let v_max_length = length(v_max);
-            let max_samples = max(2u * settings.samples, 2u);
-            let n = f32(min(max_samples, max(2u, 2u * u32(ceil(v_max_length * 0.5)))));
+            let n = f32(gather_sample_count(v_max_length));
             let sample_step = min(4.0 * v_max_length / n, MAX_FAST_PATH_SMOOTHING);
             if sample_step >= 1.0 {
                 let offset = v_max / v_max_length * (0.25 * sample_step / f32(RES_SCALE))

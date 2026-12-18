@@ -2379,7 +2379,7 @@ struct TestMover {
 
 /// Spins in the `test` scene: rotation is `base` turned about its own z axis by `rate` radians a
 /// second, all at `at`.
-#[derive(Component)]
+#[derive(Component, Clone, Copy)]
 struct TestSpinner {
     at: Vec3,
     base: Quat,
@@ -2449,43 +2449,36 @@ fn spawn_test(
         ));
     }
     // A wheel turned 55 degrees away from the camera, as a car's wheel is seen from ahead of it,
-    // at 75 degrees a frame. It is patterned like the quadrant disc of the `motion`
+    // at 120 degrees a frame. It is patterned like the quadrant disc of the `motion`
     // scene, so whether the blur follows the right ellipses shows: quadrants of alternating colour,
     // which should blur into smooth gradients, a ring near the rim, which should stay crisp, and a
     // ring of dots inside it, which should blur together into a band.
+    // Each piece is its own spinner, with its offset baked into its mesh, like the propeller's
+    // blades.
     let wheel_at = Vec3::new(-3.0, 2.8, -1.0);
-    let wheel = commands
-        .spawn((
-            Transform::from_translation(wheel_at),
-            Visibility::default(),
-            TestSpinner { at: wheel_at, base: Quat::from_rotation_y(55f32.to_radians()), rate: 75f32.to_radians() * 60.0 / 4.0 },
-        ))
-        .id();
-    let quadrant = meshes.add(CircularSector::new(0.8, PI / 4.0).mesh().resolution(64));
+    let wheel = TestSpinner { at: wheel_at, base: Quat::from_rotation_y(55f32.to_radians()), rate: 120f32.to_radians() * 60.0 / 4.0 };
     let colors = [material(Color::srgb(0.95, 0.7, 0.15), Vec2::ZERO), material(Color::srgb(0.2, 0.75, 0.65), Vec2::ZERO)];
+    let mut pieces = Vec::new();
     for k in 0..4 {
-        commands.spawn((
-            Mesh3d(quadrant.clone()),
-            MeshMaterial3d(colors[k % 2].clone()),
-            Transform::from_rotation(Quat::from_rotation_z(k as f32 * PI / 2.0)),
-            ChildOf(wheel),
-        ));
+        let quadrant = CircularSector::new(0.8, PI / 4.0).mesh().resolution(64).build()
+            .rotated_by(Quat::from_rotation_z(k as f32 * PI / 2.0));
+        pieces.push((quadrant, colors[k % 2].clone()));
     }
-    commands.spawn((
-        Mesh3d(meshes.add(Annulus::new(0.66, 0.73).mesh().resolution(96))),
-        MeshMaterial3d(material(Color::srgb(0.95, 0.95, 0.95), Vec2::ZERO)),
-        Transform::from_xyz(0.0, 0.0, 0.01),
-        ChildOf(wheel),
-    ));
-    let dot = meshes.add(Circle::new(0.055));
+    let ring = Annulus::new(0.66, 0.73).mesh().resolution(96).build().translated_by(Vec3::Z * 0.01);
+    pieces.push((ring, material(Color::srgb(0.95, 0.95, 0.95), Vec2::ZERO)));
     let dot_material = material(Color::srgb(0.9, 0.2, 0.2), Vec2::ZERO);
     for k in 0..12 {
         let angle = k as f32 * TAU / 12.0;
+        let dot = Circle::new(0.055).mesh().build()
+            .translated_by(Vec3::new(0.52 * ops::cos(angle), 0.52 * ops::sin(angle), 0.01));
+        pieces.push((dot, dot_material.clone()));
+    }
+    for (mesh, piece_material) in pieces {
         commands.spawn((
-            Mesh3d(dot.clone()),
-            MeshMaterial3d(dot_material.clone()),
-            Transform::from_xyz(0.52 * ops::cos(angle), 0.52 * ops::sin(angle), 0.01),
-            ChildOf(wheel),
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(piece_material),
+            Transform::from_translation(wheel_at),
+            wheel,
         ));
     }
     // A runner (Mixamo's Soldier, from the three.js examples) on an in-place run loop: the legs

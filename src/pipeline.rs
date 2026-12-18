@@ -1,6 +1,6 @@
 use bevy::{
-    asset::{load_embedded_asset, AssetServer, Handle},
-    core_pipeline::{prepass::PreviousViewData, FullscreenShader},
+    asset::{AssetServer, Handle, load_embedded_asset},
+    core_pipeline::{FullscreenShader, prepass::PreviousViewData},
     ecs::{
         component::Component,
         entity::Entity,
@@ -8,22 +8,22 @@ use bevy::{
         system::{Commands, Query, Res, ResMut},
     },
     render::{
-    render_resource::{
-        binding_types::{
-            sampler, texture_2d, texture_2d_array, texture_2d_multisampled, texture_depth_2d,
-            texture_storage_2d, uniform_buffer,
+        render_resource::{
+            BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedComputePipelineId,
+            CachedRenderPipelineId, ColorTargetState, ColorWrites, CompareFunction,
+            ComputePipelineDescriptor, DepthBiasState, DepthStencilState, DownlevelFlags,
+            FilterMode, FragmentState, PipelineCache, RenderPipelineDescriptor, Sampler,
+            SamplerBindingType, SamplerDescriptor, ShaderStages, SpecializedComputePipeline,
+            SpecializedComputePipelines, SpecializedRenderPipeline, SpecializedRenderPipelines,
+            StencilState, StorageTextureAccess, TextureFormat, TextureSampleType, TextureUsages,
+            VertexState,
+            binding_types::{
+                sampler, texture_2d, texture_2d_array, texture_2d_multisampled, texture_depth_2d,
+                texture_storage_2d, uniform_buffer,
+            },
         },
-        BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedComputePipelineId,
-        CachedRenderPipelineId, ColorTargetState, ColorWrites, CompareFunction,
-        ComputePipelineDescriptor, DepthBiasState, DepthStencilState, DownlevelFlags,
-        FragmentState, PipelineCache, RenderPipelineDescriptor, ShaderStages,
-        SpecializedComputePipeline, SpecializedComputePipelines, SpecializedRenderPipeline,
-        SpecializedRenderPipelines, StencilState, StorageTextureAccess, TextureFormat,
-        FilterMode, Sampler, SamplerBindingType, SamplerDescriptor, TextureSampleType, TextureUsages,
-        VertexState,
-    },
-    renderer::{RenderAdapter, RenderDevice},
-    view::{ExtractedView, Msaa, ViewUniform},
+        renderer::{RenderAdapter, RenderDevice},
+        view::{ExtractedView, Msaa, ViewUniform},
     },
     shader::{Shader, ShaderDefVal},
     utils::default,
@@ -36,9 +36,6 @@ pub(crate) const PREPARED_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// Each pixel's motion over the last frame in pixels (xy) and linear depth (z), kept for the next
 /// frame. Rgba, because two-channel formats can't be written as storage on WebGPU.
 pub(crate) const HISTORY_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
-/// The shape of each pixel's path beyond its velocity and curvature, two halves packed in one
-/// texel: see `Path` in `motion_blur.wesl`.
-pub(crate) const PATH_FORMAT: TextureFormat = TextureFormat::R32Uint;
 /// The format of the half resolution blur: color, and linear depth in alpha.
 pub(crate) const HALF_RESOLUTION_BLUR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// The format of the tile-resolution velocity textures.
@@ -59,6 +56,7 @@ pub struct MotionBlurPipeline {
     /// Only used without [`Self::compute_prepare`].
     pub(crate) tile_max_layout: BindGroupLayoutDescriptor,
     pub(crate) scatter_layout: BindGroupLayoutDescriptor,
+    pub(crate) cross_scatter_layout: BindGroupLayoutDescriptor,
     pub(crate) gather_layout: BindGroupLayoutDescriptor,
     pub(crate) upsample_layout: BindGroupLayoutDescriptor,
     pub(crate) fullscreen_shader: FullscreenShader,
@@ -123,10 +121,6 @@ impl MotionBlurPipeline {
                     16,
                     texture_storage_2d(HISTORY_FORMAT, StorageTextureAccess::WriteOnly),
                 ),
-                (
-                    17,
-                    texture_storage_2d(PATH_FORMAT, StorageTextureAccess::WriteOnly),
-                ),
             );
             let entries = match (compute_prepare, camera_blur) {
                 (true, true) => BindGroupLayoutEntries::with_indices(
@@ -142,7 +136,6 @@ impl MotionBlurPipeline {
                         outputs.1,
                         history.0,
                         history.1,
-                        history.2,
                     ),
                 )
                 .to_vec(),
@@ -150,13 +143,20 @@ impl MotionBlurPipeline {
                     ShaderStages::COMPUTE,
                     (
                         entries.0, entries.1, entries.2, entries.3, entries.4, outputs.0,
-                        outputs.1, history.0, history.1, history.2,
+                        outputs.1, history.0, history.1,
                     ),
                 )
                 .to_vec(),
                 (false, true) => BindGroupLayoutEntries::with_indices(
                     ShaderStages::FRAGMENT,
-                    (entries.0, entries.1, entries.2, entries.3, entries.4, previous_view),
+                    (
+                        entries.0,
+                        entries.1,
+                        entries.2,
+                        entries.3,
+                        entries.4,
+                        previous_view,
+                    ),
                 )
                 .to_vec(),
                 (false, false) => {
@@ -188,6 +188,13 @@ impl MotionBlurPipeline {
                     ((2, texture_2d(float)),),
                 ),
             ),
+            cross_scatter_layout: BindGroupLayoutDescriptor::new(
+                "motion_blur_cross_scatter_layout",
+                &BindGroupLayoutEntries::with_indices(
+                    ShaderStages::VERTEX_FRAGMENT,
+                    ((2, texture_2d(float)), (5, texture_2d(float))),
+                ),
+            ),
             gather_layout: BindGroupLayoutDescriptor::new(
                 "motion_blur_gather_layout",
                 &BindGroupLayoutEntries::with_indices(
@@ -200,7 +207,7 @@ impl MotionBlurPipeline {
                         (6, uniform_buffer::<ViewUniform>(true)),
                         (7, texture_2d(float)),
                         (9, texture_2d_array(float)),
-                        (18, texture_2d(TextureSampleType::Uint)),
+                        (19, texture_2d(float)),
                     ),
                 ),
             ),
@@ -213,7 +220,10 @@ impl MotionBlurPipeline {
                         (3, texture_2d(float)),
                         (5, texture_2d(float)),
                         (7, texture_2d(float)),
-                        (12, texture_2d(TextureSampleType::Float { filterable: true })),
+                        (
+                            12,
+                            texture_2d(TextureSampleType::Float { filterable: true }),
+                        ),
                         (14, sampler(SamplerBindingType::Filtering)),
                     ),
                 ),
@@ -292,6 +302,8 @@ pub enum MotionBlurPass {
     TileMax,
     /// Dilates tile velocities along their direction of motion.
     Scatter,
+    /// Dilates them again, keeping the velocities that move across the ones `Scatter` kept.
+    CrossScatter,
     /// Blurs the image.
     Gather,
     /// Blurs one pixel of every 2x2 block of the image, into a half resolution target.
@@ -347,9 +359,10 @@ impl SpecializedComputePipeline for MotionBlurPipeline {
         shader_defs.push("COMPUTE_PREPARE".into());
         ComputePipelineDescriptor {
             label: Some("motion_blur_prepare_pipeline".into()),
-            layout: vec![self
-                .prepare_layout(key.multisampled, key.camera_blur)
-                .clone()],
+            layout: vec![
+                self.prepare_layout(key.multisampled, key.camera_blur)
+                    .clone(),
+            ],
             shader: self.shader.clone(),
             shader_defs,
             entry_point: Some("prepare".into()),
@@ -422,9 +435,20 @@ impl SpecializedRenderPipeline for MotionBlurPipeline {
                 "tile_max",
                 TILE_VELOCITY_FORMAT,
             ),
-            MotionBlurPass::Scatter => RenderPipelineDescriptor {
-                label: Some("motion_blur_scatter_pipeline".into()),
-                layout: vec![self.scatter_layout.clone()],
+            MotionBlurPass::Scatter | MotionBlurPass::CrossScatter => RenderPipelineDescriptor {
+                label: Some(
+                    if key.pass == MotionBlurPass::Scatter {
+                        "motion_blur_scatter_pipeline"
+                    } else {
+                        "motion_blur_cross_scatter_pipeline"
+                    }
+                    .into(),
+                ),
+                layout: vec![if key.pass == MotionBlurPass::Scatter {
+                    self.scatter_layout.clone()
+                } else {
+                    self.cross_scatter_layout.clone()
+                }],
                 vertex: VertexState {
                     shader: self.shader.clone(),
                     shader_defs: shader_defs.clone(),
@@ -432,7 +456,14 @@ impl SpecializedRenderPipeline for MotionBlurPipeline {
                     buffers: vec![],
                     constants: vec![],
                 },
-                fragment: Some(fragment("scatter_fragment", TILE_VELOCITY_FORMAT)),
+                fragment: Some(fragment(
+                    if key.pass == MotionBlurPass::Scatter {
+                        "scatter_fragment"
+                    } else {
+                        "cross_scatter_fragment"
+                    },
+                    TILE_VELOCITY_FORMAT,
+                )),
                 depth_stencil: Some(DepthStencilState {
                     format: TILE_DEPTH_FORMAT,
                     depth_write_enabled: Some(true),
@@ -483,6 +514,7 @@ pub enum MotionBlurPreparePipelines {
 pub struct MotionBlurPipelineIds {
     pub prepare: MotionBlurPreparePipelines,
     pub scatter: CachedRenderPipelineId,
+    pub cross_scatter: CachedRenderPipelineId,
     pub gather: CachedRenderPipelineId,
     /// Fills in the full resolution image from the gather pass: an upsample with
     /// [`ReconstructionMotionBlur::half_resolution`](crate::ReconstructionMotionBlur::half_resolution),
@@ -522,6 +554,7 @@ pub(crate) fn prepare_motion_blur_pipelines(
                         && matches!(
                             pass,
                             MotionBlurPass::Scatter
+                                | MotionBlurPass::CrossScatter
                                 | MotionBlurPass::Gather
                                 | MotionBlurPass::HalfResolutionGather
                         ),
@@ -544,6 +577,7 @@ pub(crate) fn prepare_motion_blur_pipelines(
         commands.entity(entity).insert(MotionBlurPipelineIds {
             prepare,
             scatter: specialize(MotionBlurPass::Scatter),
+            cross_scatter: specialize(MotionBlurPass::CrossScatter),
             gather: specialize(if half_resolution {
                 MotionBlurPass::HalfResolutionGather
             } else {

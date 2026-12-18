@@ -5,9 +5,8 @@
 //! [`MotionBlur`](bevy::post_process::motion_blur::MotionBlur).
 
 use crate::pipeline::{
-    MotionBlurPipeline, MotionBlurPipelineIds, MotionBlurPreparePipelines, HISTORY_FORMAT, PATH_FORMAT,
-    PREPARED_FORMAT,
-    TILE_DEPTH_FORMAT, TILE_VELOCITY_FORMAT,
+    HISTORY_FORMAT, MotionBlurPipeline, MotionBlurPipelineIds, MotionBlurPreparePipelines,
+    PREPARED_FORMAT, TILE_DEPTH_FORMAT, TILE_VELOCITY_FORMAT,
 };
 use bevy::{
     app::{App, Plugin},
@@ -30,8 +29,9 @@ use bevy::{
     },
     pbr::Bluenoise,
     post_process::bloom::bloom,
-    reflect::{std_traits::ReflectDefault, Reflect},
+    reflect::{Reflect, std_traits::ReflectDefault},
     render::{
+        GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
         diagnostic::RecordDiagnostics,
         extract_component::{
             ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin,
@@ -50,10 +50,9 @@ use bevy::{
         sync_component::SyncComponent,
         texture::{CachedTexture, GpuImage, TextureCache},
         view::{
-            prepare_view_targets, Msaa, ViewDepthStencilTexture, ViewTarget, ViewUniformOffset,
-            ViewUniforms,
+            Msaa, ViewDepthStencilTexture, ViewTarget, ViewUniformOffset, ViewUniforms,
+            prepare_view_targets,
         },
-        GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
     },
 };
 
@@ -66,7 +65,11 @@ pub mod pipeline; // TEMP-MB-TIMING
 
 /// TEMP-MB: `MB_QUARTER` blurs one pixel of every 4x4 block instead of 2x2, for measuring only.
 pub(crate) fn res_scale() -> u32 {
-    if std::env::var("MB_QUARTER").is_ok() { 4 } else { 2 }
+    if std::env::var("MB_QUARTER").is_ok() {
+        4
+    } else {
+        2
+    }
 }
 
 /// The size, in pixels, of the square screen tiles that velocities are reduced to.
@@ -208,11 +211,12 @@ pub struct ReconstructionMotionBlur {
     /// straight line. The blur is centered on the rendered instant, and the rim of a spinning
     /// wheel stays round.
     ///
-    /// Off by default: it only shows on things turning by tens of degrees a frame, and keeping the
-    /// history costs a texture the size of the screen, written and read once per frame. At
-    /// 2560x1440 on an M5 MacBook Air, this added up to 0.38 ms, about a third of the blur's cost.
-    /// Off, it costs nothing: none of it is compiled in. Without compute shaders (WebGL2), this
-    /// has no effect.
+    /// On by default: anything with wheels turns by tens of degrees a frame, and without it a
+    /// spinning wheel's blur streaks across it rather than around it. The history is kept at a
+    /// quarter of the pixels, in two textures, 15 MB at 2560x1440, written and read once per
+    /// frame. At that size on an M5 MacBook Air, it added 0.3 to 0.7 ms, about a third of the
+    /// blur's cost. Off, it costs nothing: none of it is compiled in. Without compute shaders
+    /// (WebGL2), this has no effect.
     pub velocity_history: bool,
 }
 
@@ -225,7 +229,7 @@ impl Default for ReconstructionMotionBlur {
             camera_translation_blur: 1.0,
             half_resolution: true,
             max_blur: 0.05,
-            velocity_history: false,
+            velocity_history: true,
         }
     }
 }
@@ -284,13 +288,12 @@ pub struct MotionBlurTextures {
     /// compute prepare pass, and a single texel when the setting is off, since the compute pass's
     /// bind group always has them.
     history: Option<(CachedTexture, CachedTexture)>,
-    /// The rest of the shape of each pixel's path, with the velocity history: a single texel
-    /// otherwise, since the gather pass's bind group always has it.
-    path: CachedTexture,
     /// The largest velocity of each tile.
     tile_max: CachedTexture,
     /// The largest velocity that reaches each tile, after scattering tiles along their velocity.
     neighbor_max: CachedTexture,
+    /// The largest velocity that reaches each tile across [`Self::neighbor_max`].
+    cross_neighbor_max: CachedTexture,
     /// Depth buffer used to keep the largest velocity while scattering.
     scatter_depth: CachedTexture,
     /// The number of tiles.
@@ -404,9 +407,17 @@ fn prepare_motion_blur_textures(
             ),
             history: pipeline.compute_prepare.then(|| {
                 let size = if settings.velocity_history != 0 {
-                    size
+                    Extent3d {
+                        width: size.width.div_ceil(2),
+                        height: size.height.div_ceil(2),
+                        depth_or_array_layers: 1,
+                    }
                 } else {
-                    Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }
+                    Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    }
                 };
                 let mut history =
                     |label| texture(label, HISTORY_FORMAT, size, TextureUsages::STORAGE_BINDING);
@@ -416,16 +427,6 @@ fn prepare_motion_blur_textures(
                 );
                 if *flip { (a, b) } else { (b, a) }
             }),
-            path: texture(
-                "motion_blur_path",
-                PATH_FORMAT,
-                if pipeline.compute_prepare && settings.velocity_history != 0 {
-                    size
-                } else {
-                    Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }
-                },
-                if pipeline.compute_prepare { TextureUsages::STORAGE_BINDING } else { TextureUsages::empty() },
-            ),
             tile_max: texture(
                 "motion_blur_tile_max",
                 TILE_VELOCITY_FORMAT,
@@ -435,6 +436,12 @@ fn prepare_motion_blur_textures(
             // Render targets of the scatter pass.
             neighbor_max: texture(
                 "motion_blur_neighbor_max",
+                TILE_VELOCITY_FORMAT,
+                tile_count,
+                TextureUsages::RENDER_ATTACHMENT,
+            ),
+            cross_neighbor_max: texture(
+                "motion_blur_cross_neighbor_max",
                 TILE_VELOCITY_FORMAT,
                 tile_count,
                 TextureUsages::RENDER_ATTACHMENT,
@@ -537,8 +544,9 @@ pub fn motion_blur(
     let Some(depth_view) = depth.attachment.depth_stencil_views().depth_only_view() else {
         return;
     };
-    let (Some(scatter_pipeline), Some(gather_pipeline)) = (
+    let (Some(scatter_pipeline), Some(cross_scatter_pipeline), Some(gather_pipeline)) = (
         pipeline_cache.get_render_pipeline(pipeline_ids.scatter),
+        pipeline_cache.get_render_pipeline(pipeline_ids.cross_scatter),
         pipeline_cache.get_render_pipeline(pipeline_ids.gather),
     ) else {
         return;
@@ -620,7 +628,6 @@ pub fn motion_blur(
                 BindGroupEntries::with_indices((
                     (15, &read.default_view),
                     (16, &write.default_view),
-                    (17, &textures.path.default_view),
                 ))
                 .iter()
                 .cloned(),
@@ -729,6 +736,40 @@ pub fn motion_blur(
         render_pass.draw(0..tile_count * 6, 0..1);
         pass_span.end(&mut render_pass);
     }
+    // Then again, keeping the largest velocity that moves across the one kept above.
+    {
+        let cross_scatter_bind_group = render_device.create_bind_group(
+            Some("motion_blur_cross_scatter_bind_group"),
+            &pipeline_cache.get_bind_group_layout(&motion_blur_pipeline.cross_scatter_layout),
+            &BindGroupEntries::with_indices((
+                (2, &textures.tile_max.default_view),
+                (5, &textures.neighbor_max.default_view),
+            )),
+        );
+        let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some("motion_blur_cross_scatter"),
+            color_attachments: &[Some(color_attachment(
+                &textures.cross_neighbor_max.default_view,
+            ))],
+            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                view: &textures.scatter_depth.default_view,
+                depth_ops: Some(Operations {
+                    load: LoadOp::Clear(0.0),
+                    store: StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let tile_count = textures.tile_count.width * textures.tile_count.height;
+        let pass_span = diagnostics.pass_span(&mut render_pass, "motion_blur_cross_scatter");
+        render_pass.set_render_pipeline(cross_scatter_pipeline);
+        render_pass.set_bind_group(0, &cross_scatter_bind_group, &[]);
+        render_pass.draw(0..tile_count * 6, 0..1);
+        pass_span.end(&mut render_pass);
+    }
 
     // Pass 3: blur.
     // Spatiotemporal blue noise jitters the samples. Without the `bluenoise_texture` feature this
@@ -751,7 +792,11 @@ pub fn motion_blur(
                 render_device
                     .create_texture(&TextureDescriptor {
                         label: Some("motion_blur_fallback_noise"),
-                        size: Extent3d { width: 1, height: 1, depth_or_array_layers: 2 },
+                        size: Extent3d {
+                            width: 1,
+                            height: 1,
+                            depth_or_array_layers: 2,
+                        },
                         mip_level_count: 1,
                         sample_count: 1,
                         dimension: TextureDimension::D2,
@@ -779,7 +824,7 @@ pub fn motion_blur(
             (6, view_binding),
             (7, &textures.prepared.default_view),
             (9, &blue_noise_view),
-            (18, &textures.path.default_view),
+            (19, &textures.cross_neighbor_max.default_view),
         )),
     );
     let gather_target = match &textures.gather_output {

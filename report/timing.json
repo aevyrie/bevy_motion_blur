@@ -1,36 +1,19 @@
 {
   "M5 MacBook Air": {
     "old": {
-      "tracers": 1.72,
-      "test": 1.85,
-      "jet_track": 1.85
+      "tracers": 1.85,
+      "test": 1.98,
+      "jet_track": 1.88
     },
     "new": {
-      "tracers": 0.64,
-      "test": 0.77,
-      "jet_track": 1.22
+      "tracers": 0.95,
+      "test": 1.16,
+      "jet_track": 1.88
     },
     "full": {
-      "tracers": 0.79,
-      "test": 0.98,
-      "jet_track": 1.89
-    }
-  },
-  "M4 Max": {
-    "old": {
-      "tracers": 0.54,
-      "test": 0.89,
-      "jet_track": 0.56
-    },
-    "new": {
-      "tracers": 0.32,
-      "test": 0.66,
-      "jet_track": 0.54
-    },
-    "full": {
-      "tracers": 0.35,
-      "test": 0.66,
-      "jet_track": 0.67
+      "tracers": 1.29,
+      "test": 1.77,
+      "jet_track": 2.54
     }
   }
 }

@@ -30,17 +30,16 @@ FONT = '/System/Library/Fonts/Helvetica.ttc'
 # Filter configurations. `new` is the default: half resolution, 8 samples.
 CONFIGS = {
     'old': {'MB_IMPL': 'old'},
-    'new': {'MB_IMPL': 'new', 'MB_HALFRES': '1'},
-    'full': {'MB_IMPL': 'new'},
-    'history': {'MB_IMPL': 'new', 'MB_HALFRES': '1', 'MB_HISTORY': '1'},
+    'new': {'MB_IMPL': 'new', 'MB_HALFRES': '1', 'MB_HISTORY': '1'},
+    'full': {'MB_IMPL': 'new', 'MB_HISTORY': '1'},
+    'nohist': {'MB_IMPL': 'new', 'MB_HALFRES': '1'},
 }
 
 # The showcase: every clip is 30 fps with a 360 degree shutter, open the whole frame. Scene time
 # runs at 60 eval frames per second times MB_TIMESCALE, so a time scale of 1 is real time at 60 fps.
 CLIP_FPS = 30
 CLIP_ENV = {'MB_TIMESCALE': str(60 / CLIP_FPS), 'MB_SHUTTER': '1.0', 'MB_MSAA': '1', 'MB_SPARSE': '1'}
-# The clips show the new filter with velocity history on, so turning motion blurs along its curve.
-CLIP_NEW = {**CONFIGS['new'], 'MB_HISTORY': '1'}
+CLIP_NEW = CONFIGS['new']
 SHOWCASE = [
     # (id, eval scene, first frame, last frame, title, caption). Frames are counted at 60 fps;
     # `clip_frames` gives the eval frames that cover the same time at CLIP_FPS.
@@ -52,7 +51,7 @@ SHOWCASE = [
     ('jet', 'jet', 37, 87, 'Jet pass', 'A MiG-23 passing at 250 m/s.'),
     ('blast', 'destruction', 14, 90, 'Blast', 'Blocks flung out of an explosion against the sky.'),
     ('jettrack', 'jet_track', 30, 90, 'Tracking the jet', 'The camera turns to follow the jet.'),
-    ('test', 'test', 80, 240, 'Test scene', 'A runner in place, a fast pillar and a box over a plain wall.'),
+    ('test', 'test', 80, 240, 'Test scene', 'A runner in place, a fast pillar and boxes over a plain wall, one flying at the camera, a propeller facing it and a patterned wheel turned away from it.'),
 ]
 
 # The wheel clip's car accelerates at ROLL_ACCEL from rest (see the eval), its wheels 0.4834 m in
@@ -102,7 +101,7 @@ SHUTTER_RUNS = [('s30', 30, '0.5'), ('s120', 120, '0.5'), ('s120fixed', 120, '2.
 # Rows of the grid: (label, left run, right run).
 SHUTTER_GRID = [('30 fps', 's30', 's30'), ('120 fps', 's120', 's120fixed')]
 SHUTTER_COLUMNS = ['Bevy: 180° shutter', 'Blur fixed at 30 fps (Unreal’s default)']
-SHUTTER_ENV = {'MB_MSAA': '1', **CONFIGS['new'], 'MB_HISTORY': '1'}
+SHUTTER_ENV = {'MB_MSAA': '1', **CONFIGS['new']}
 
 # Ground truth: each frame averaged from `n` unblurred renders spread over the default shutter.
 GT_ENV = {'MB_HDR': '1', 'MB_HEADLESS': '1', 'MB_SPARSE': '1', 'MB_NOBLOOM': '1'}
@@ -114,7 +113,7 @@ GROUND_TRUTH = [
     ('jet_track', 'Tracking the jet', [60], 64),
 ]
 # Score runs per configuration: the new filter's noise depends on the frame, so average a few.
-SCORE_RUNS = {'old': 1, 'new': 2, 'full': 2, 'history': 2}
+SCORE_RUNS = {'old': 1, 'new': 2, 'full': 2, 'nohist': 2}
 # Comparison sheets: (eval scene, frame, crop x0 y0 x1 y1, caption).
 SHEETS = [
     ('tracers', 60, (700, 240, 1860, 940),
@@ -130,8 +129,8 @@ SPIN_SPEEDS = [99, 48, 24, 12]  # degrees a frame; the sheet shows the first
 # instant. It matches ground truth from 32 rendered instants at 24 degrees a frame to 1.1 RMSE, most
 # of which is the coarser time steps of the rendered one.
 SPIN_CENTER, SPIN_RADIUS = (1280.0, 720.0), 608.0  # 3.8 of the 9 units the view is tall
-SPIN_CONFIGS = [('old', 'Old', CONFIGS['old']), ('new', 'New', CONFIGS['new']),
-                ('history', 'New, velocity history', {**CONFIGS['new'], 'MB_HISTORY': '1'})]
+SPIN_CONFIGS = [('old', 'Old', CONFIGS['old']), ('nohist', 'New, no velocity history', CONFIGS['nohist']),
+                ('new', 'New (default)', CONFIGS['new'])]
 SPIN_CROP = (1280, 720, 1980, 1420)  # the lower right quarter of the disc, rim included
 
 # GPU timing: median over 400 frames.
@@ -160,7 +159,7 @@ _inputs = None
 # to any scene. Bump a scene's entry when its code in the eval changes, and EVAL_EPOCH when code
 # every scene shares does (capture, clock, lighting, the camera).
 EVAL_EPOCH = 1
-SCENE_EPOCH = {'motion': 3, 'wheel': 2, 'test': 3}
+SCENE_EPOCH = {'motion': 3, 'wheel': 2, 'test': 4}
 
 
 def render_key(env):
@@ -830,6 +829,7 @@ JS = r'''
 METHODS = [('No blur', '#7f8e9e'), ('Old', '#338ced'), ('New, half res (default)', '#0aac23'), ('New, full res', '#0aac23')]
 # What the charts compare: the old filter and the new one at its defaults.
 CHART_METHODS = [('Old', '#338ced'), ('New', '#0aac23')]
+ACCURACY_METHODS = CHART_METHODS + [('New, no velocity history', '#c84fd8')]
 # Methods drawn hatched.
 HOLLOW = {'New, full res'}
 
@@ -915,12 +915,12 @@ def stage_html(force):
     for scene, title, frames, n in GROUND_TRUTH:
         for f in frames:
             nb = json.loads((CACHE / 'score' / 'old' / scene / 'scores.json').read_text())[str(f)][0]['noblur_rmse']
-            vals = [nb] + [mean_rmse(c, scene, f) for c in ('old', 'new', 'full')]
+            vals = [nb] + [mean_rmse(c, scene, f) for c in ('old', 'new', 'full', 'nohist')]
             best = min(vals[1:])
             cells = ''.join(f'<td{" class=best" if v == best and i else ""}>{v:.1f}</td>' for i, v in enumerate(vals))
             rows.append(f'<tr><td>{title}, {f}</td>{cells}</tr>')
             groups.append((f'{title}, frame {f}', vals))
-    accuracy_chart = column_bar_chart([(g, v[1:3]) for g, v in groups], CHART_METHODS, 'Error (RMSE) from ground truth, 0&ndash;255 display scale. Lower is better.', axis='Error, RMSE (0&ndash;255)',
+    accuracy_chart = column_bar_chart([(g, [v[1], v[2], v[4]]) for g, v in groups], ACCURACY_METHODS, 'Error (RMSE) from ground truth, 0&ndash;255 display scale. Lower is better.', axis='Error, RMSE (0&ndash;255)',
                                label='Error from ground truth per scene and frame, lower is better')
     sheets = '\n'.join(f'<figure><img src="media/gt_{s}_{f}.jpg" alt="Ground truth, old and new filter side by side." loading="lazy"><figcaption>{c} Scores are for the whole frame.</figcaption></figure>'
                        for s, f, _, c in SHEETS)
@@ -938,10 +938,10 @@ def stage_html(force):
                 for v in vals) + (f'<td>{vals[0] / vals[1]:.1f}&times;</td>' if vals[0] and vals[1] else '<td>&ndash;</td>') + '</tr>')
             tgroups.append((f'{title.split(", ")[0]}, {short}', vals))
     # One chart per machine, on the same scale, so the machines compare by eye.
-    peak = max(results[m][c][sc] for m in machines for c in ('old', 'new') for sc, _ in TIMING)
+    peak = max(results[m][c][sc] for m in machines for c in ('old', 'new') for sc, _ in TIMING if results[m][c].get(sc) is not None)
     perf_chart = '\n'.join(
         f'<h3 class="charthead">{mach}</h3>' + column_bar_chart(
-            [(title, [results[mach][c][scene] for c in ('old', 'new')]) for scene, title in TIMING], CHART_METHODS,
+            [(title, [results[mach][c].get(scene) for c in ('old', 'new')]) for scene, title in TIMING], CHART_METHODS,
             f'{mach}: median GPU milliseconds per frame. Lower is better.', ' ms', 2, axis='GPU time per frame (ms)',
             label=f'GPU time of the blur per scene on the {mach}, lower is better', ymax=peak)
         for mach in machines)
@@ -966,29 +966,29 @@ def stage_html(force):
 {scenes}
 </div>
 <section>
-<p>Clips are 30 fps with a 360&deg; shutter, open for the whole of each frame, and play at real speed, rendered at 2560&times;1440 with MSAA and no TAA. The new filter runs at 8 samples and half resolution, its defaults, with <code>velocity_history</code> on (see <a href="#spin">Spinning objects</a>). Keys act on the player: <b>s</b> for split, <b>o</b>/<b>n</b> or <b>f</b> to flip, space to pause, &larr; &rarr; to step a frame, [ ] for speed.</p>
+<p>Clips are 30 fps with a 360&deg; shutter, open for the whole of each frame, and play at real speed, rendered at 2560&times;1440 with MSAA and no TAA. The new filter runs at its defaults: 8 samples, half resolution and velocity history (see <a href="#spin">Spinning objects</a>). Keys act on the player: <b>s</b> for split, <b>o</b>/<b>n</b> or <b>f</b> to flip, space to pause, &larr; &rarr; to step a frame, [ ] for speed.</p>
 <h2 id="shutter">Shutter angle and frame rate</h2>
 <p>A camera’s shutter is open for part of each frame: a 180&deg; shutter for half of it. Film is shot at 24 fps with a 180&deg; shutter, which is where the familiar look of motion blur in movies comes from. Blur is how far things move while the shutter is open, so at the same shutter angle, doubling the frame rate halves the blur in each frame. Motion reads the same overall, with each frame sharper and twice as many of them. <code>shutter_angle</code> works the same way: it is the fraction of the frame the shutter is open, and the blur follows each frame’s own motion.</p>
 <p>Unreal Engine instead sizes blur for 30 fps by default (<code>r.MotionBlur.TargetFPS</code>), whatever the frame rate: at 120 fps every frame is blurred as if the shutter stayed open for twice the frame’s own length (a 720&deg; shutter). Below, the feet of the runner in the test scene over {SHUTTER_SPAN * 1000:.0f} ms, slowed down {round(round(SHUTTER_SPAN * 120) * SHUTTER_HOLD / SHUTTER_SPAN)}&times;. At 30 fps the two are the same. At 120 fps, Bevy’s blur covers a quarter as much motion, as each frame does, while the fixed blur keeps the 30 fps smear on four times as many frames.</p>
 <figure class="grid2"><video src="media/shutter.mp4" poster="media/shutter.jpg" controls loop muted playsinline preload="metadata"></video><figcaption>Left: Bevy with a 180&deg; shutter. Right: blur fixed at 30 fps. Top: 30 fps, each frame held while four 120 fps frames pass below.</figcaption></figure>
 <h2 id="accuracy">Error from ground truth</h2>
-<p>Ground truth is each frame rendered without blur at many instants across the shutter and averaged in HDR: what a camera would record. Scores are RMSE from it on a 0&ndash;255 display scale, over the pixels where either image differs from the unblurred frame, with the blur cap and bloom off. Lower is better. The new filter is shown at its default, half resolution; at full resolution its error is within 2 of that in every scene (see the table).</p>
+<p>Ground truth is each frame rendered without blur at many instants across the shutter and averaged in HDR: what a camera would record. Scores are RMSE from it on a 0&ndash;255 display scale, over the pixels where either image differs from the unblurred frame, with the blur cap and bloom off. Lower is better. The new filter is shown at its defaults, half resolution with velocity history (see <a href="#spin">Spinning objects</a>); at full resolution its error is within 2 of the default in every scene (see the table). The test scene’s propeller and wheel turn 60&deg; and 120&deg; a frame, which is where velocity history lowers the error; elsewhere it changes it by 0.3 or less.</p>
 {accuracy_chart}
 <details class="tv"><summary>Table</summary><div class="tw"><table>
-<thead><tr><th>Scene, frame</th><th>No blur</th><th>Old</th><th>New, half res (default)</th><th>New, full res</th></tr></thead>
+<thead><tr><th>Scene, frame</th><th>No blur</th><th>Old</th><th>New, half res (default)</th><th>New, full res</th><th>New, no velocity history</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table></div></details>
 {sheets}
 <h2 id="spin">Spinning objects</h2>
-<p>Motion vectors give where each pixel was a frame ago, not the path it took there, so the blur runs along the straight line between the two. On something turning quickly that line cuts across each arc: the rim of a spinning wheel smears outward into a polygon instead of staying round. With <code>velocity_history</code> on, the filter keeps each pixel’s motion from the frame before, measures how far its direction has turned since, and blurs along a curve that turns by as much. Velocity history is off by default.</p>
-<p>Below, a disc with a polar checker spins at a constant 24&deg; a frame, with a 360&deg; shutter; ground truth averages 32 instants across it, scored as above. The old filter can’t blur past the disc’s outline, so its rim stays sharp, and inside it the checker blurs into chevrons. The new filter blurs the rim, but in straight lines that leave the circle and throw bright streaks outward, and here it scores worse than the old filter. With velocity history the rim’s blur stays close to the circle and the checker’s blur bends with it, though some still spills outward past the rim at the bottom.</p>
-<figure><img src="media/spin_{SPIN_SPEEDS[0]}.jpg" alt="Ground truth, old filter, new filter and new filter with velocity history on the spinning disc, two by two." loading="lazy"><figcaption>Spinning disc at {SPIN_SPEEDS[0]}&deg; a frame, its lower right quarter. Scores are for the whole frame.</figcaption></figure>
+<p>Motion vectors give where each pixel was a frame ago, not the path it took there, so the blur runs along the straight line between the two. On something turning quickly that line cuts across each arc: the rim of a spinning wheel smears outward into a polygon instead of staying round. With <code>velocity_history</code> on, the filter keeps each pixel’s motion and depth from the two frames before, fits a circle in 3D through the point’s last three positions, and blurs along that circle as it appears on screen, so a wheel seen at a slant blurs along its ellipse. Where those positions are missing because something has just passed in front, it takes the turn of the surface around the pixel instead: how the lines to its neighbours turned within the surface’s plane. Velocity history is on by default.</p>
+<p>Below, a disc with a polar checker spins at a constant {SPIN_SPEEDS[0]}&deg; a frame, with a 360&deg; shutter; ground truth averages 32 instants across it, scored as above. The truth is a set of even rings inside a sharp rim: the disc turns within its own outline. The old filter can’t blur past that outline, so its rim stays sharp, but inside it the checker blurs into swirls. Without velocity history, the new filter blurs in straight lines that leave the circle and throw streaks outward, and scores worst. With it, its default, the checker blurs into the rings the truth shows, though the rim blurs outward where the truth stays sharp. The table gives all four speeds.</p>
+<figure><img src="media/spin_{SPIN_SPEEDS[0]}.jpg" alt="Ground truth, old filter, new filter without velocity history and new filter at its defaults on the spinning disc, two by two." loading="lazy"><figcaption>Spinning disc at {SPIN_SPEEDS[0]}&deg; a frame, its lower right quarter. Scores are for the whole frame.</figcaption></figure>
 <div class="tw"><table>
 <thead><tr><th>Disc speed</th>{''.join(f'<th>{label}</th>' for _, label, _ in SPIN_CONFIGS)}</tr></thead>
 <tbody>{spin_rows}</tbody></table></div>
 <p>The <a href="#player" data-scene="wheel">spinning wheels</a> clip at the top shows the same on a car: its wheels spin up from still to 99&deg; a frame over 4 s, with the speed in the corner of each frame, so you can find where each filter gives out.</p>
-<p>It costs 0.1&ndash;0.3 ms a frame at 2560&times;1440 on the M5 MacBook Air, 15&ndash;40% of the blur’s own cost, most of it in storing and reading back the previous motion. Off, none of it is compiled in. In the scenes above, where little turns by more than a few degrees a frame, it changes the error by under 2%.</p>
+<p>It costs 0.3&ndash;0.7 ms a frame at 2560&times;1440 on the M5 MacBook Air, about a third of the blur’s cost, most of it in reading back the previous motion, and 15 MB of memory. Turned off, none of it is compiled in. In the scenes above where little turns by more than a few degrees a frame, it changes the error by under 3%.</p>
 <h2 id="perf">Performance</h2>
-<p>GPU time of the whole blur per frame in milliseconds (lower is better), at 2560&times;1440 on two Macs at either end of Apple’s range: an M5 MacBook Air and an M4 Max. Each value is the median over 400 frames, taking the lowest of three runs. The new filter skips pixels with no motion nearby, so it gains the most when little of the screen moves, and it gains far more on the Air’s small GPU. On the M5 MacBook Air it is 1.5&ndash;2.7&times; faster than the old filter; on the M4 Max it is 1.0&ndash;1.7&times; faster, and with the whole screen moving (tracking the jet) the two cost about the same. The new filter is shown at its default, half resolution. Full resolution costs up to 55% more, the most when the whole screen moves, and on the M4 Max that makes it slower than the old filter there (see the table). On the M4 Max the test scene’s frame times spread by 35% or more within every run, so its numbers there are rough.</p>
+<p>GPU time of the whole blur per frame in milliseconds (lower is better), at 2560&times;1440 on an M5 MacBook Air. Each value is the median over 400 frames, taking the lowest of three runs. The new filter is shown at its defaults: half resolution, with velocity history. It skips pixels with no motion nearby, so it gains the most when little of the screen moves: 1.9&times; faster than the old filter on the tracers and 1.7&times; on the test scene. With the whole screen moving (tracking the jet) the two cost the same. Full resolution costs 35&ndash;55% more, which makes it slower than the old filter on the jet (see the table).</p>
 {perf_chart}
 <details class="tv"><summary>Table</summary><div class="tw"><table>
 <thead><tr><th>Scene</th><th>GPU</th><th>Old</th><th>New, half res (default)</th><th>New, full res</th><th>Default, times faster than old</th></tr></thead>
@@ -1014,14 +1014,16 @@ def stage_html(force):
 <li><b>Static detail survives half resolution.</b> A pixel that isn’t moving keeps its full-resolution colour; only the blur passing over it is upsampled, taken from static neighbours on the same surface. Upsampling the whole blurred colour, the usual approach, softens everything near motion.</li>
 <li><b>Slow parts keep their full blur.</b> A point blurred over a length of 2|v| covers each pixel along it for 1/(2|v|) of the exposure, but the samples are spread over the neighbourhood’s fastest blur. Weighting each sample in front by the ratio of the two keeps the coverage right for anything slower than the fastest motion nearby. Without it, the blur of a spinning propeller fades early everywhere but at the tips, which set the neighbourhood’s speed.</li>
 <li><b>Sweep test with an angle tolerance.</b> A sample only counts if its line of motion passes within a pixel, or a few degrees, of the pixel being shaded. The tolerance matters on turning objects: the fastest motion nearby can come from another part of the object and point a few degrees off, and without slack the blur ahead of a cornering car stops at its nose.</li>
+<li><b>A second direction for still pixels.</b> Besides each neighbourhood’s fastest motion, a second scatter keeps the fastest one whose blur runs well off that line, and still pixels sample along it in place of the perpendicular. Where two blades of a propeller cross the same neighbourhood at different angles, the background between them picks up both blurs instead of leaving a hard-edged gap along the slower one.</li>
 <li><b>Edges move with the object in front.</b> With MSAA, each pixel takes the motion of its nearest sample rather than sample 0, so a bright object’s edge no longer drags a one-pixel line of background along with it.</li>
 <li><b>Camera rotation and translation, separately.</b> Reprojecting each pixel’s depth with the previous frame’s camera separates camera motion from object motion, and reprojecting it again with only the previous rotation splits that into turning and moving. <code>camera_rotation_blur</code> and <code>camera_translation_blur</code> scale each, so a game can keep the streaks of flying forward while turning the view stays sharp, and moving objects blur either way. Unity and Unreal scale camera blur as a whole; with both at the default of 1.0 the path compiles out, so it costs nothing unless used.</li>
 </ul>
-<p>Passes: <b>prepare</b> (motion to blur radius, packed with depth; tile maxima), <b>scatter</b> (tile motion spread along its direction), <b>gather</b> (the reconstruction itself) and <b>smooth</b> (evens the samples into a streak and, at half resolution, fills in the full-resolution pixels). Options: <code>camera_rotation_blur</code>, <code>camera_translation_blur</code>, <code>half_resolution</code> (on by default), <code>velocity_history</code> (off by default), <code>samples</code> and <code>max_blur</code>. It runs on WebGPU and WebGL2.</p>
+<p>Passes: <b>prepare</b> (motion to blur radius, packed with depth; tile maxima), <b>scatter</b> (tile motion spread along its direction, then again for the fastest motion off that line), <b>gather</b> (the reconstruction itself) and <b>smooth</b> (evens the samples into a streak and, at half resolution, fills in the full-resolution pixels). Options: <code>camera_rotation_blur</code>, <code>camera_translation_blur</code>, <code>half_resolution</code> (on by default), <code>velocity_history</code> (on by default), <code>samples</code> and <code>max_blur</code>. It runs on WebGPU and WebGL2.</p>
 <h2 id="limits">Limits</h2>
 <ul>
 <li>Motion vectors cover one frame. Without velocity history the blur follows a straight line; with it, a curve that turns at a constant rate. Neither follows motion that speeds up or slows down within a frame, like a foot at the end of its swing, which blurs to the wrong length.</li>
-<li>Each neighbourhood is blurred along a single direction, taken from its fastest motion. A fast-spinning propeller’s blades blur into slightly sheared bars rather than the clean fans the truth shows, even with velocity history.</li>
+<li>A moving pixel is blurred along its own motion and its neighbourhood’s fastest motion; a still one, along the fastest motion and the fastest that runs well off its line. Where more directions than that cross, as between the blades of a fast propeller, the blur can still shear into bars rather than the clean fans the truth shows.</li>
+<li>Velocity history follows a point over its last three frames, and where those are missing, the turn of the surface around it. Something too fast for its motion vectors to follow, turning more than half a turn a frame, blurs along the turn they show, not the one it made.</li>
 <li>Anything hidden at the rendered instant, such as a tracer behind a pillar, has no pixels to blur.</li>
 <li>At 8 samples some grain remains where a fast object’s blur fades out; TAA only partly removes it there.</li>
 </ul>
