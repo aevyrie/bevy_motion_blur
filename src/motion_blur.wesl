@@ -112,6 +112,13 @@ struct PreviousViewUniforms {
 @group(0) @binding(15) var history: texture_2d<f32>;
 @if(VELOCITY_HISTORY)
 @group(0) @binding(16) var history_output: texture_storage_2d<rgba16float, write>;
+// The shape of each pixel's path beyond its velocity and curvature, packed with `pack2x16float`:
+// how far its bend leans along the motion (x), and the angle it turns through over the blur (y).
+// See `Path`.
+@if(VELOCITY_HISTORY)
+@group(0) @binding(17) var path_output: texture_storage_2d<r32uint, write>;
+@if(CURVED_MOTION)
+@group(0) @binding(18) var path_shape: texture_2d<u32>;
 @if(COMPUTE_PREPARE)
 @group(0) @binding(11) var tile_max_output: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(12) var half_resolution_blur: texture_2d<f32>;
@@ -212,19 +219,35 @@ fn prepare_pixel(coords: vec2<i32>, screen_size: vec2<f32>) -> vec4<f32> {
     let linear_depth = to_linear_depth(ndc_depth);
     // How fast the path turns, in radians per pixel along it, toward `perpendicular(motion)`.
     var curvature = 0.0;
-    @if(VELOCITY_HISTORY) {
-        textureStore(history_output, coords, vec4(motion, linear_depth, 0.0));
-        let centered = centered_motion(coords, motion, linear_depth);
-        motion = centered.xy;
-        curvature = centered.z;
-    }
     // The shutter angle is the fraction of the frame that the shutter is open, and the blur radius
     // is half of that.
-    var velocity = motion * (0.5 * settings.shutter_angle);
-    let len = length(velocity);
+    let half_exposure = 0.5 * settings.shutter_angle;
     let max_len = settings.max_blur * screen_size.x;
-    if len > max_len {
-        velocity *= max_len / len;
+    @if(VELOCITY_HISTORY) {
+        let last = last_motion(coords, motion, linear_depth, screen_size);
+        // The fourth channel keeps how deep the point was a frame before, for the next frame's
+        // circle through three of its positions. Zero where that is unknown.
+        textureStore(history_output, coords, vec4(motion, linear_depth, select(0.0, last.z, last_found(last))));
+        var path = turning_path(coords, motion, linear_depth, last, half_exposure, screen_size);
+        let len = length(path.a);
+        if len > max_len {
+            // Shrinking the whole path keeps its shape.
+            path.a *= max_len / len;
+            path.b *= max_len / len;
+        }
+        let a_length = length(path.a);
+        var along = 0.0;
+        if a_length > 1e-3 {
+            curvature = (path.a.x * path.b.y - path.a.y * path.b.x) / (a_length * a_length * a_length);
+            along = dot(path.b, path.a) / a_length;
+        }
+        textureStore(path_output, coords, vec4(pack2x16float(vec2(along, path.theta)), 0u, 0u, 0u));
+        return vec4(path.a, linear_depth, curvature);
+    }
+    var velocity = motion * half_exposure;
+    let speed = length(velocity);
+    if speed > max_len {
+        velocity *= max_len / speed;
     }
     return vec4(velocity, linear_depth, curvature);
 }
@@ -232,8 +255,16 @@ fn prepare_pixel(coords: vec2<i32>, screen_size: vec2<f32>) -> vec4<f32> {
 /// Whether a texel of the velocity history is on the surface at `linear_depth`, and moved far
 /// enough to have a direction.
 @if(VELOCITY_HISTORY)
-fn same_surface(last: vec4<f32>, linear_depth: f32) -> bool {
-    return abs(last.z - linear_depth) <= 0.02 * linear_depth && dot(last.xy, last.xy) >= 0.25;
+fn same_surface(last: vec4<f32>, linear_depth: f32, reach: f32, speed: f32) -> bool {
+    let depth_change = abs(last.z - linear_depth);
+    let last_speed = length(last.xy);
+    // Farther in depth only for a point that moved at a similar speed: that is what tells a point
+    // turning toward the camera from whatever else is near it, like the ground passing under a
+    // tire, where the tire barely moves. Loosely: on a circle seen at 70 degrees, the speed on
+    // screen varies threefold around it.
+    let turning_toward = depth_change <= 0.02 * linear_depth + reach
+        && last_speed > 0.3 * speed && last_speed < 3.3 * speed;
+    return (depth_change <= 0.02 * linear_depth || turning_toward) && last_speed >= 0.5;
 }
 
 /// The direction of the motion at the rendered instant, from the motion over the frame that ended
@@ -244,20 +275,35 @@ fn same_surface(last: vec4<f32>, linear_depth: f32) -> bool {
 /// half of that turn points it along the motion now. The chord is also shorter than the arc the
 /// point sweeps, by `sin(turn / 2) / (turn / 2)`, so it is lengthened to the arc.
 @if(VELOCITY_HISTORY)
-fn centered_motion(coords: vec2<i32>, motion: vec2<f32>, linear_depth: f32) -> vec3<f32> {
+fn last_found(last: vec4<f32>) -> bool {
+    return last.z > 0.0;
+}
+
+/// The history texel where this pixel's point was a frame ago: its motion over that frame (xy),
+/// its depth then (z), and its depth a frame before that (w). All zero if there is none.
+@if(VELOCITY_HISTORY)
+fn last_motion(coords: vec2<i32>, motion: vec2<f32>, linear_depth: f32, screen_size: vec2<f32>) -> vec4<f32> {
     // Where the point was a frame ago.
     let source = vec2<i32>(floor(vec2<f32>(coords) + 0.5 - motion));
     let size = vec2<i32>(textureDimensions(history));
     if any(source < vec2(0)) || any(source >= size) {
-        return vec3(motion, 0.0);
+        return vec4(0.0);
     }
     if dot(motion, motion) < 0.25 {
-        return vec3(motion, 0.0);
+        return vec4(0.0);
     }
     // Only from the same surface: not where this point was hidden, or the history is unset. And
-    // only for motion long enough to have a direction.
+    // only for motion long enough to have a direction. Anything turning toward the camera, like
+    // a wheel seen from ahead of or behind its axle, changes depth by much more than a fixed
+    // tolerance allows over a fast turn, and would lose its history: allow for a point that moved
+    // up to four times as far in depth as across the screen, a path that leans up to 76 degrees
+    // away from the screen.
+    // The size of a pixel at this depth: `w` over the projection's vertical scale, across half the
+    // screen's height.
+    let w = view.clip_from_view[2].w * -linear_depth + view.clip_from_view[3].w;
+    let reach = 4.0 * length(motion) * 2.0 * w / (view.clip_from_view[1].y * screen_size.y);
     var last = textureLoad(history, source, 0);
-    if !same_surface(last, linear_depth) {
+    if !same_surface(last, linear_depth, reach, length(motion)) {
         // At an object's silhouette, where it moves fastest, the point can land just outside its
         // outline a frame ago, on whatever was behind it. Take a neighbor on the same surface
         // instead: falling back to the unturned motion there, with no curvature, would give the
@@ -271,14 +317,22 @@ fn centered_motion(coords: vec2<i32>, motion: vec2<f32>, linear_depth: f32) -> v
             );
             let neighbor = clamp(source + offsets[i], vec2(0), size - 1);
             let candidate = textureLoad(history, neighbor, 0);
-            if !found && same_surface(candidate, linear_depth) {
+            if !found && same_surface(candidate, linear_depth, reach, length(motion)) {
                 last = candidate;
                 found = true;
             }
         }
         if !found {
-            return vec3(motion, 0.0);
+            return vec4(0.0);
         }
+    }
+    return last;
+}
+
+@if(VELOCITY_HISTORY)
+fn centered_motion(motion: vec2<f32>, last: vec4<f32>) -> vec3<f32> {
+    if !last_found(last) {
+        return vec3(motion, 0.0);
     }
     let turn = atan2(last.x * motion.y - last.y * motion.x, dot(last.xy, motion));
     // A point turning steadily moves about as far each frame: two chords of very different
@@ -298,6 +352,110 @@ fn centered_motion(coords: vec2<i32>, motion: vec2<f32>, linear_depth: f32) -> v
         (s * motion.x + c * motion.y) * stretch,
         2.0 * sin(half) / length(motion),
     );
+}
+
+/// The path a pixel's point sweeps over the blur, `s` from -1 to 1 across the exposure:
+/// `a sin(theta s) / theta + b (1 - cos(theta s)) / theta^2`. A point turning steadily about an
+/// axis moves on a circle, which the camera sees as an ellipse: this is that ellipse's arc, through
+/// the pixel, with `a` its velocity there and `theta` the angle it turns through in half the
+/// exposure. A circle on screen is the case where `b` is perpendicular to `a`, and as long as it is
+/// turned by `theta`; a straight line is the limit as `theta` goes to zero.
+struct Path {
+    a: vec2<f32>,
+    b: vec2<f32>,
+    theta: f32,
+}
+
+/// A point in view space, from its position on screen in pixels and its linear depth.
+fn view_position(pixel: vec2<f32>, linear_depth: f32, screen_size: vec2<f32>) -> vec3<f32> {
+    let ndc = vec2(pixel.x / screen_size.x * 2.0 - 1.0, 1.0 - pixel.y / screen_size.y * 2.0);
+    let z = -linear_depth;
+    let m = view.clip_from_view;
+    let w = m[2].w * z + m[3].w;
+    return vec3(
+        (ndc.x * w - m[2].x * z - m[3].x) / m[0].x,
+        (ndc.y * w - m[2].y * z - m[3].y) / m[1].y,
+        z,
+    );
+}
+
+/// Where a point in view space lands on screen, in pixels; `w` of its clip position in `z`.
+fn screen_position(position: vec3<f32>, screen_size: vec2<f32>) -> vec3<f32> {
+    let clip = view.clip_from_view * vec4(position, 1.0);
+    let ndc = clip.xy / clip.w;
+    return vec3(vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * screen_size, clip.w);
+}
+
+/// The pixel's path over the exposure, from its last three positions. Something spinning, like a
+/// wheel, moves each of its points on a circle, but seen from any angle but straight on, that
+/// circle is an ellipse on screen, which bends hardest at its ends and least at its sides. Fitting
+/// a circle to its last three positions on screen gets the bend wrong everywhere but where it
+/// happens to match, and the blur runs off the wheel. In view space, the three positions lie on
+/// the point's actual circle, and projecting that gives the ellipse. Only when the three are on
+/// the same surface, and turn by about as much each frame; otherwise, a circle on screen.
+@if(VELOCITY_HISTORY)
+fn turning_path(
+    coords: vec2<i32>,
+    motion: vec2<f32>,
+    linear_depth: f32,
+    last: vec4<f32>,
+    half_exposure: f32,
+    screen_size: vec2<f32>,
+) -> Path {
+    let pixel = vec2<f32>(coords) + 0.5;
+    // A circle on screen, from the turn between the last two motion vectors.
+    let centered = centered_motion(motion, last);
+    let a = centered.xy * half_exposure;
+    let a_length = length(a);
+    let flat_path = Path(a, vec2(-a.y, a.x) * (centered.z * a_length), centered.z * a_length);
+    // Something turning by under a degree over the blur is as good as straight, and most moving
+    // pixels are: skip the circle for them.
+    if last_found(last) && last.w > 0.0 && linear_depth < 0.5 * FAR_DEPTH && abs(flat_path.theta) > 0.02 {
+        let p0 = view_position(pixel, linear_depth, screen_size);
+        let p1 = view_position(pixel - motion, last.z, screen_size);
+        let p2 = view_position(pixel - motion - last.xy, last.w, screen_size);
+        // The circle through the three: its center, and its axis, the way the point turns.
+        let e1 = p1 - p0;
+        let e2 = p2 - p0;
+        let normal = cross(e1, e2);
+        let nn = dot(normal, normal);
+        if nn > 1e-6 * dot(e1, e1) * dot(e2, e2) {
+            let center = p0 + cross(dot(e1, e1) * e2 - dot(e2, e2) * e1, normal) / (2.0 * nn);
+            let r0 = p0 - center;
+            let r1 = p1 - center;
+            let r2 = p2 - center;
+            let turned = cross(r1, r0);
+            let axis = turned / max(length(turned), 1e-30);
+            let turn = atan2(length(turned), dot(r1, r0));
+            let turn_before = atan2(dot(cross(r2, r1), axis), dot(r2, r1));
+            let ratio = turn_before / max(turn, 1e-6);
+            let theta = turn * half_exposure;
+            if ratio > 0.67 && ratio < 1.5 && theta > 1e-3 {
+                let side = cross(axis, r0);
+                let ahead = screen_position(center + r0 * cos(theta) + side * sin(theta), screen_size);
+                let behind = screen_position(center + r0 * cos(theta) - side * sin(theta), screen_size);
+                if ahead.z > 0.0 && behind.z > 0.0 {
+                    // Exact at the two ends of the blur and at the pixel, for an ellipse.
+                    let path = Path(
+                        (ahead.xy - behind.xy) * (0.5 * theta / sin(theta)),
+                        (ahead.xy + behind.xy - 2.0 * pixel) * (0.5 * theta * theta / (1.0 - cos(theta))),
+                        theta,
+                    );
+                    // Depths from the wrong surface, at a silhouette, can put the circle anywhere:
+                    // only trust it where it moves about as fast as the motion vector says, and the
+                    // same way. A wild velocity would become its whole tile's, and blur its
+                    // neighbors along it. Loosely: on a circle seen at 70 degrees, the speed on
+                    // screen varies threefold around it.
+                    let chord = length(motion) * half_exposure;
+                    let speed = length(path.a);
+                    if speed > 0.3 * chord && speed < 3.3 * chord && dot(path.a, motion) > 0.0 {
+                        return path;
+                    }
+                }
+            }
+        }
+    }
+    return flat_path;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -606,6 +764,57 @@ fn along_path(direction: vec2<f32>, distance: f32, curvature: f32) -> vec2<f32> 
     return (direction * sin(a) + vec2(-direction.y, direction.x) * (1.0 - cos(a))) / curvature;
 }
 
+/// A pixel's `Path`, from its prepared velocity and curvature, and with the curved motion, the
+/// rest of its shape.
+fn load_path(q: vec2<i32>, velocity: vec2<f32>, curvature: f32) -> Path {
+    let len = length(velocity);
+    var along = 0.0;
+    var theta = curvature * len;
+    @if(CURVED_MOTION) {
+        let shape = unpack2x16float(textureLoad(path_shape, q, 0).x);
+        along = shape.x;
+        theta = shape.y;
+    }
+    let direction = velocity / max(len, 1e-6);
+    let b = direction * along + vec2(-direction.y, direction.x) * (curvature * len * len);
+    return Path(velocity, b, theta);
+}
+
+/// The point at `s` (-1 to 1) along a `Path`.
+fn path_point(path: Path, s: f32) -> vec2<f32> {
+    if abs(path.theta) < 1e-3 {
+        return path.a * s + path.b * (0.5 * s * s);
+    }
+    let angle = path.theta * s;
+    return path.a * (sin(angle) / path.theta)
+        + path.b * ((1.0 - cos(angle)) / (path.theta * path.theta));
+}
+
+/// How far `q` is from a `Path` through the origin, in pixels.
+fn path_distance(path: Path, q: vec2<f32>) -> f32 {
+    let a_length = length(path.a);
+    // `path.a * sin + path.b * (1 - cos)`, divided by `theta` and its square, maps the unit circle
+    // centered on (0, 1) onto the path's ellipse.
+    let u = path.a / path.theta;
+    let v = path.b / (path.theta * path.theta);
+    let det = u.x * v.y - u.y * v.x;
+    if abs(path.theta) > 1e-3 && abs(det) > 1e-3 * dot(u, u) {
+        let x = (q.x * v.y - q.y * v.x) / det;
+        let y = (u.x * q.y - u.y * q.x) / det;
+        let r = vec2(x, y - 1.0);
+        let r_length = max(length(r), 1e-6);
+        // Off the circle by `r_length - 1` along its radius; on screen, that is the area the map
+        // scales by over the length it scales the tangent by.
+        let tangent = vec2(-r.y, r.x) / r_length;
+        return abs(r_length - 1.0) * abs(det) / max(length(u * tangent.x + v * tangent.y), 1e-6);
+    }
+    // Nearly straight, or seen edge on: the parabola.
+    let direction = path.a / max(a_length, 1e-6);
+    let along = dot(q, direction);
+    let curvature = (path.a.x * path.b.y - path.a.y * path.b.x) / max(a_length * a_length * a_length, 1e-9);
+    return abs(direction.x * q.y - direction.y * q.x - 0.5 * curvature * along * along);
+}
+
 /// The gather pass's output alpha. At half resolution it carries the blurred pixel's linear depth,
 /// so that the upsample can read the depths of four neighbors with a single `textureGather`. At
 /// full resolution it keeps the scene's alpha.
@@ -706,6 +915,9 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     // would land within the center's reach next to a much faster object, and the background there
     // would stay sharp. A nearly static pixel keeps the full spread to explore the perpendicular.
     let center_extent = mix(v_max_length, min(v_c_length, v_max_length), center_moving);
+    let center_path = load_path(p, center.xy, curvature_c);
+    // Samples along a moving center follow its own path, ellipse and all.
+    let follow_center = center_moving >= 1.0;
 
     // Samples are split into two layers. The foreground layer is made of samples in front of the
     // center pixel whose blur passes over it, and covers the pixel by the fraction of samples that
@@ -735,7 +947,11 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         let curvature = select(curvature_n, curvature_c, along_center);
         let sample_distance = abs(t) * extent;
         let sample_coords = clamp(
-            p + vec2<i32>(round(along_path(direction, t * extent, curvature))),
+            p + vec2<i32>(round(select(
+                along_path(direction, t * extent, curvature),
+                path_point(center_path, t * extent / v_c_length),
+                along_center && follow_center,
+            ))),
             vec2(0),
             screen_size - 1,
         );
@@ -761,8 +977,9 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         // bright object moving mostly sideways, sampled from a static pixel above it, still gets a
         // small weight, and its brightness turns that into a visible smear perpendicular to its
         // motion. Instead, measure how far the center lies from the line the sample sweeps along.
-        let w_b = sweep_coverage(
-            vec2<f32>(sample_coords - p), v_s / v_s_length, sample_distance, curvature_s);
+        let sample_path = Path(v_s, vec2(-v_s.y, v_s.x) * (curvature_s * length(v_s)), curvature_s * length(v_s));
+        let w_b = saturate(2.0 - path_distance(sample_path, vec2<f32>(p - sample_coords))
+            / (1.0 + 0.1 * sample_distance));
 
         // A sample in front counts if its own blur reaches the center pixel. A sample behind counts
         // if the center pixel's blur reaches it, revealing the background behind the center.
@@ -778,7 +995,13 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         // outside its silhouette, leaving a seam along the outline it has at the shutter's middle.
         let density = mix(1.0, min(extent / v_s_length, 4.0), saturate(v_s_length - 0.5));
         let front = foreground * reaches(sample_distance, v_s_length) * w_b * density;
-        let behind = background * reaches(sample_distance, v_c_length) * w_a;
+        // Behind, the sample shows through only where the center pixel's own path crosses it. On
+        // something spinning, that path circles inside the object's outline, which never moves,
+        // so what is behind it is never revealed: tested by direction and reach alone, the ground
+        // behind a spinning wheel shows through it.
+        let on_center_path = mix(1.0, saturate(2.0 - path_distance(center_path, vec2<f32>(sample_coords - p))
+            / (1.0 + 0.1 * sample_distance)), center_moving);
+        let behind = background * reaches(sample_distance, v_c_length) * w_a * on_center_path;
         foreground_sum += sample_color * front;
         foreground_weight += front;
         foreground_coverage += select(vec2(front, 0.0), vec2(0.0, front), along_center);

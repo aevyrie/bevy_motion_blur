@@ -36,6 +36,9 @@ pub(crate) const PREPARED_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// Each pixel's motion over the last frame in pixels (xy) and linear depth (z), kept for the next
 /// frame. Rgba, because two-channel formats can't be written as storage on WebGPU.
 pub(crate) const HISTORY_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+/// The shape of each pixel's path beyond its velocity and curvature, two halves packed in one
+/// texel: see `Path` in `motion_blur.wesl`.
+pub(crate) const PATH_FORMAT: TextureFormat = TextureFormat::R32Uint;
 /// The format of the half resolution blur: color, and linear depth in alpha.
 pub(crate) const HALF_RESOLUTION_BLUR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// The format of the tile-resolution velocity textures.
@@ -120,6 +123,10 @@ impl MotionBlurPipeline {
                     16,
                     texture_storage_2d(HISTORY_FORMAT, StorageTextureAccess::WriteOnly),
                 ),
+                (
+                    17,
+                    texture_storage_2d(PATH_FORMAT, StorageTextureAccess::WriteOnly),
+                ),
             );
             let entries = match (compute_prepare, camera_blur) {
                 (true, true) => BindGroupLayoutEntries::with_indices(
@@ -135,6 +142,7 @@ impl MotionBlurPipeline {
                         outputs.1,
                         history.0,
                         history.1,
+                        history.2,
                     ),
                 )
                 .to_vec(),
@@ -142,7 +150,7 @@ impl MotionBlurPipeline {
                     ShaderStages::COMPUTE,
                     (
                         entries.0, entries.1, entries.2, entries.3, entries.4, outputs.0,
-                        outputs.1, history.0, history.1,
+                        outputs.1, history.0, history.1, history.2,
                     ),
                 )
                 .to_vec(),
@@ -192,6 +200,7 @@ impl MotionBlurPipeline {
                         (6, uniform_buffer::<ViewUniform>(true)),
                         (7, texture_2d(float)),
                         (9, texture_2d_array(float)),
+                        (18, texture_2d(TextureSampleType::Uint)),
                     ),
                 ),
             ),

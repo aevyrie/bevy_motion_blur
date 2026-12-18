@@ -5,7 +5,7 @@
 //! [`MotionBlur`](bevy::post_process::motion_blur::MotionBlur).
 
 use crate::pipeline::{
-    MotionBlurPipeline, MotionBlurPipelineIds, MotionBlurPreparePipelines, HISTORY_FORMAT,
+    MotionBlurPipeline, MotionBlurPipelineIds, MotionBlurPreparePipelines, HISTORY_FORMAT, PATH_FORMAT,
     PREPARED_FORMAT,
     TILE_DEPTH_FORMAT, TILE_VELOCITY_FORMAT,
 };
@@ -280,6 +280,9 @@ pub struct MotionBlurTextures {
     /// compute prepare pass, and a single texel when the setting is off, since the compute pass's
     /// bind group always has them.
     history: Option<(CachedTexture, CachedTexture)>,
+    /// The rest of the shape of each pixel's path, with the velocity history: a single texel
+    /// otherwise, since the gather pass's bind group always has it.
+    path: CachedTexture,
     /// The largest velocity of each tile.
     tile_max: CachedTexture,
     /// The largest velocity that reaches each tile, after scattering tiles along their velocity.
@@ -409,6 +412,16 @@ fn prepare_motion_blur_textures(
                 );
                 if *flip { (a, b) } else { (b, a) }
             }),
+            path: texture(
+                "motion_blur_path",
+                PATH_FORMAT,
+                if pipeline.compute_prepare && settings.velocity_history != 0 {
+                    size
+                } else {
+                    Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }
+                },
+                if pipeline.compute_prepare { TextureUsages::STORAGE_BINDING } else { TextureUsages::empty() },
+            ),
             tile_max: texture(
                 "motion_blur_tile_max",
                 TILE_VELOCITY_FORMAT,
@@ -603,6 +616,7 @@ pub fn motion_blur(
                 BindGroupEntries::with_indices((
                     (15, &read.default_view),
                     (16, &write.default_view),
+                    (17, &textures.path.default_view),
                 ))
                 .iter()
                 .cloned(),
@@ -761,6 +775,7 @@ pub fn motion_blur(
             (6, view_binding),
             (7, &textures.prepared.default_view),
             (9, &blue_noise_view),
+            (18, &textures.path.default_view),
         )),
     );
     let gather_target = match &textures.gather_output {
