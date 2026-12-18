@@ -123,8 +123,12 @@ SHEETS = [
 # Spinning disc: a polar checker turning at a constant rate, which a straight blur cuts across.
 # Ground truth averages the whole of a 360° shutter; the filters run with the blur cap off.
 SPIN_ENV = {**GT_ENV, 'MB_SCENE': 'disc', 'MB_SHOTS': '60', 'MB_TIMESCALE': '1.0', 'MB_SHUTTER': '1.0'}
-SPIN_SPEEDS = [24, 12]  # degrees a frame; the sheet shows the first
-SPIN_SUBFRAMES = 32
+SPIN_SPEEDS = [99, 48, 24, 12]  # degrees a frame; the sheet shows the first
+# The disc is unlit, seen face on and spins rigidly about the middle of the frame, so its ground
+# truth is the sharp frame averaged over the turn the shutter spans: one render instead of one per
+# instant. It matches ground truth from 32 rendered instants at 24 degrees a frame to 1.1 RMSE, most
+# of which is the coarser time steps of the rendered one.
+SPIN_CENTER, SPIN_RADIUS = (1280.0, 720.0), 608.0  # 3.8 of the 9 units the view is tall
 SPIN_CONFIGS = [('old', 'Old', CONFIGS['old']), ('new', 'New', CONFIGS['new']),
                 ('history', 'New, velocity history', {**CONFIGS['new'], 'MB_HISTORY': '1'})]
 SPIN_CROP = (1280, 720, 1980, 1420)  # the lower right quarter of the disc, rim included
@@ -402,38 +406,62 @@ def stage_score(force):
             log(f'score {cfg}/{scene}: ' + ', '.join(f'{f}: {statistics.mean(s["rmse"] for s in v):.2f}' for f, v in scores.items()))
 
 
+def rotated_average(sharp, deg, n):
+    """The disc in `sharp` averaged over `n` turns spread evenly across `deg` degrees."""
+    h, w, _ = sharp.shape
+    (cx, cy), r = SPIN_CENTER, SPIN_RADIUS
+    x0, x1, y0, y1 = int(cx - r - 2), int(cx + r + 3), int(cy - r - 2), int(cy + r + 3)
+    yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+    dx, dy = xx + 0.5 - cx, yy + 0.5 - cy
+    acc = np.zeros((y1 - y0, x1 - x0, 3), np.float32)
+    for k in range(n):
+        a = math.radians(deg * ((k + 0.5) / n - 0.5))
+        sx = math.cos(a) * dx - math.sin(a) * dy + cx - 0.5
+        sy = math.sin(a) * dx + math.cos(a) * dy + cy - 0.5
+        ix, iy = np.floor(sx).astype(int), np.floor(sy).astype(int)
+        fx, fy = (sx - ix)[..., None], (sy - iy)[..., None]
+        ix, iy = ix.clip(0, w - 2), iy.clip(0, h - 2)
+        acc += (sharp[iy, ix] * (1 - fx) * (1 - fy) + sharp[iy, ix + 1] * fx * (1 - fy)
+                + sharp[iy + 1, ix] * (1 - fx) * fy + sharp[iy + 1, ix + 1] * fx * fy)
+    out = sharp.copy()
+    inside = dx ** 2 + dy ** 2 < (r - 1.5) ** 2
+    out[y0:y1, x0:x1][inside] = (acc / n)[inside]
+    return out
+
+
 def stage_spin(force):
     """Ground truth and each configuration on the spinning disc, at each speed."""
     for deg in SPIN_SPEEDS:
         base = {**SPIN_ENV, 'MB_SPIN': str(deg)}
         gt = CACHE / 'spin' / str(deg) / 'gt'
-        key = json.dumps([base, SPIN_SUBFRAMES], sort_keys=True)
+        n = max(64, 2 * deg)
+        key = json.dumps([base, 'rotated', n, SPIN_CENTER, SPIN_RADIUS], sort_keys=True)
         if force or not stamp_ok(gt, key):
-            shutil.rmtree(gt, ignore_errors=True)
-            work = gt / 'work'
             t0 = time.time()
-            for k in range(SPIN_SUBFRAMES):
-                for f in work.glob('screenshot-*'):
-                    f.unlink()
-                run_eval(work, {**base, 'MB_OFF': '1', 'MB_TIME_OFFSET': str((k + 0.5) / SPIN_SUBFRAMES - 0.5)})
-                subprocess.run([tool('hdracc'), str(gt / 'f060.acc'), str(work / 'screenshot-f060.hdr16')], check=True)
-            run_eval(gt / 'sharp', {**base, 'MB_OFF': '1'})
-            shutil.rmtree(work)
+            sharp_file = gt / 'sharp' / 'screenshot-f060.hdr16'
+            if force or not sharp_file.exists():
+                shutil.rmtree(gt / 'sharp', ignore_errors=True)
+                run_eval(gt / 'sharp', {**base, 'MB_OFF': '1'})
+            avg = rotated_average(load_hdr16(sharp_file), deg, n)
+            # As an accumulation of one frame, which is what hdrerr and load_acc read.
+            with open(gt / 'f060.acc', 'wb') as f:
+                f.write(np.array([avg.shape[1], avg.shape[0], 1], np.uint32).tobytes())
+                f.write(avg.astype(np.float32).tobytes())
             write_stamp(gt, key)
-            log(f'spin {deg}: ground truth x {SPIN_SUBFRAMES} in {time.time() - t0:.0f}s')
+            log(f'spin {deg}: ground truth in {time.time() - t0:.0f}s')
         for cfg, _, env in SPIN_CONFIGS:
             d = CACHE / 'spin' / str(deg) / cfg
             full = {**base, **env, 'MB_MAXBLUR': '1'}
             k2 = render_key(full)
-            if not force and stamp_ok(d, k2):
-                continue
-            shutil.rmtree(d, ignore_errors=True)
-            run_eval(d, full)
+            if force or not stamp_ok(d, k2):
+                shutil.rmtree(d, ignore_errors=True)
+                run_eval(d, full)
+                write_stamp(d, k2)
+            # Scored every time, as the ground truth can change without the render.
             out = subprocess.run([tool('hdrerr'), str(gt / 'sharp' / 'screenshot-f060.hdr16'), str(d / 'screenshot-f060.hdr16'), '-',
                                   str(gt / 'f060.acc')], check=True, capture_output=True, text=True).stdout
             score = {k: float(v) for k, v in re.findall(r'(\w+)=([\d.]+)', out)}
             (d / 'score.json').write_text(json.dumps(score))
-            write_stamp(d, k2)
             log(f'spin {deg} {cfg}: {score["rmse"]:.2f}')
 
 
