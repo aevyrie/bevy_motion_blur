@@ -136,12 +136,26 @@ def file_hash(p):
 
 
 _inputs = None
-def inputs_hash():
-    """What every render depends on: the eval binary and the shader it loads at run time."""
+# Renders are keyed on what they depend on, not on the eval binary, which changes with any edit
+# to any scene. Bump a scene's entry when its code in the eval changes, and EVAL_EPOCH when code
+# every scene shares does (capture, clock, lighting, the camera).
+EVAL_EPOCH = 1
+SCENE_EPOCH = {'motion': 2, 'wheel': 1}
+
+
+def render_key(env):
+    """Everything a render with eval settings `env` depends on: Bevy (pinned in Cargo.lock) and the
+    scene, then for the new filter the plugin's source and the shader it loads at run time."""
     global _inputs
     if _inputs is None:
-        _inputs = file_hash(EVAL) + file_hash(SHADER)
-    return _inputs
+        plugin = hashlib.sha1()
+        for f in sorted((CRATE / 'src').glob('*')):
+            plugin.update(f.name.encode() + f.read_bytes())
+        _inputs = (file_hash(CRATE / 'Cargo.lock'), plugin.hexdigest())
+    lock, plugin = _inputs
+    new = env.get('MB_IMPL') != 'old' and 'MB_OFF' not in env
+    scene = env.get('MB_SCENE', '')
+    return f'{lock} e{EVAL_EPOCH} s{SCENE_EPOCH.get(scene, 1)} {plugin if new else "-"} ' + json.dumps(env, sort_keys=True)
 
 
 def stamp_ok(d, key):
@@ -219,7 +233,7 @@ def stage_render(force):
         for cfg in ('old', 'new'):
             d = CACHE / 'frames' / cfg / cid
             env = {**CLIP_ENV, **(CLIP_NEW if cfg == 'new' else CONFIGS[cfg]), 'MB_SCENE': scene, 'MB_SHOTS': f'{a}-{b}'}
-            key = inputs_hash() + json.dumps(env, sort_keys=True)
+            key = render_key(env)
             if not force and stamp_ok(d, key):
                 continue
             # Render beside the cached frames, then keep the cached ones if they look the same:
@@ -259,7 +273,7 @@ def stage_shutter(force):
         d = CACHE / 'frames' / 'shutter' / cid
         a, b = shutter_frames(fps)
         env = {**SHUTTER_ENV, 'MB_SCENE': SHUTTER_SCENE, 'MB_TIMESCALE': str(60 / fps), 'MB_SHUTTER': shutter, 'MB_SHOTS': f'{a}-{b}'}
-        key = inputs_hash() + json.dumps(env, sort_keys=True)
+        key = render_key(env)
         if not force and stamp_ok(d, key):
             continue
         shutil.rmtree(d, ignore_errors=True)
@@ -348,7 +362,7 @@ def stage_score(force):
             d = CACHE / 'score' / cfg / scene
             env = {**GT_ENV, **CONFIGS[cfg], 'MB_MAXBLUR': '1', 'MB_SCENE': scene,
                    'MB_SHOTS': ','.join(str(f) for f in frames)}
-            key = inputs_hash() + json.dumps([env, runs], sort_keys=True)
+            key = render_key(env) + f' x{runs}'
             if not force and stamp_ok(d, key):
                 continue
             shutil.rmtree(d, ignore_errors=True)
@@ -392,7 +406,7 @@ def stage_spin(force):
         for cfg, _, env in SPIN_CONFIGS:
             d = CACHE / 'spin' / str(deg) / cfg
             full = {**base, **env, 'MB_MAXBLUR': '1'}
-            k2 = inputs_hash() + json.dumps(full, sort_keys=True)
+            k2 = render_key(full)
             if not force and stamp_ok(d, k2):
                 continue
             shutil.rmtree(d, ignore_errors=True)
@@ -437,7 +451,7 @@ def stage_timing(force):
                 d = CACHE / 'timing' / cfg / scene
                 rd = d / f'run{rnd}'
                 env = {**CONFIGS[cfg], 'MB_GPU_TIMING': '1', 'MB_TIMING_WINDOW': '400', 'MB_SHOTS': '500', 'MB_SCENE': scene}
-                key = inputs_hash() + json.dumps(env, sort_keys=True)
+                key = render_key(env)
                 if not force and stamp_ok(rd, key):
                     continue
                 shutil.rmtree(rd, ignore_errors=True)
