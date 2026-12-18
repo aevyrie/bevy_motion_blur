@@ -722,9 +722,13 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         // `extent / |v_s|` makes the coverage that fraction. Without it, anything slower than the
         // fastest motion nearby covers too little, and the ends of its blur fade out early: the
         // tips of a spinning propeller, whose fastest point sets the whole neighborhood's speed.
-        // Capped, so that a nearly static sample next to something fast can't add much noise.
-        let front = foreground * reaches(sample_distance, v_s_length) * w_b
-            * min(extent / v_s_length, 4.0);
+        // Capped, so that a slow sample next to something fast can't add much noise. A static
+        // sample isn't spread over a blur at all, so it keeps a weight of one: it only reaches the
+        // center from right beside it, and is then the surface the center is on, half "in front"
+        // at the same depth. Weighted up too, it would darken the blur of a bright object just
+        // outside its silhouette, leaving a seam along the outline it has at the shutter's middle.
+        let density = mix(1.0, min(extent / v_s_length, 4.0), saturate(v_s_length - 0.5));
+        let front = foreground * reaches(sample_distance, v_s_length) * w_b * density;
         let behind = background * reaches(sample_distance, v_c_length) * w_a;
         foreground_sum += sample_color * front;
         foreground_weight += front;
