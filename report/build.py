@@ -168,20 +168,22 @@ def write_stamp(d, key):
 
 
 def run_eval(d, env, last_file=None, timeout=900):
-    """Runs the eval headless in `d`. With `last_file`, stops it once that file stops changing."""
+    """Runs the eval headless in `d`. It exits by itself once its last shot is on disk; with
+    `last_file`, a watchdog stops it if it is still running 15 s after that file last changed."""
     d.mkdir(parents=True, exist_ok=True)
     full_env = {**os.environ, 'MB_HEADLESS': '1', 'BEVY_ASSET_ROOT': str(CRATE), **env}
     with open(d / 'run.log', 'w') as logf:
         p = subprocess.Popen(['nice', '-n', '15', str(EVAL)], cwd=d, env=full_env, stdout=logf, stderr=subprocess.STDOUT)
         t0 = time.time()
         while p.poll() is None:
-            if last_file and (d / last_file).exists() and time.time() - (d / last_file).stat().st_mtime > 3:
+            if last_file and (d / last_file).exists() and time.time() - (d / last_file).stat().st_mtime > 15:
+                log(f'eval in {d} still running 15 s after its last shot: stopping it')
                 p.terminate()
                 break
             if time.time() - t0 > timeout:
                 p.kill()
                 raise RuntimeError(f'eval timed out in {d}')
-            time.sleep(0.5)
+            time.sleep(0.1)
         p.wait()
 
 
