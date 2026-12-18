@@ -73,8 +73,8 @@ enum Scene {
     /// under an orthographic camera: shows whether blur follows arcs or runs off along chords.
     Disc,
     /// A 1975 Porsche 911 accelerating from a standstill down a straight, filmed by a camera
-    /// tracking alongside it: over 4 s the wheels spin up from still to 99° a frame, to find
-    /// where blur on spinning wheels breaks down.
+    /// tracking alongside it: over 4 s the wheels spin up from still to 99° a frame at 30 fps,
+    /// to find where blur on spinning wheels breaks down.
     Wheel,
 }
 
@@ -2298,10 +2298,9 @@ fn animate_turn(clock: Res<Clock>, movers: Query<(&mut Transform, &Mover)>) {
 // Wheel
 // -------------------------------------------------------------------------------------------------
 
-/// The car's acceleration down the straight, in m/s²: far more than a real car, so that one
-/// 4 s clip covers the whole range. From a standstill at t = 0 it reaches 50 m/s at t = 4 s, when
-/// its wheels turn 99° a frame at 60 fps.
-const ROLL_ACCEL: f32 = 12.5;
+/// The car's acceleration down the straight, in m/s², about what a fast car manages. From a
+/// standstill at t = 0 it reaches 25 m/s at t = 4 s, when its wheels turn 99° a frame at 30 fps.
+const ROLL_ACCEL: f32 = 6.25;
 /// Where the car starts on the straight, along X.
 const ROLL_START: f32 = -200.0;
 

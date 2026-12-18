@@ -34,16 +34,17 @@ CONFIGS = {
     'full': {'MB_IMPL': 'new'},
 }
 
-# The showcase: every clip is 60 fps with a 360 degree shutter, open the whole frame. Scene time
+# The showcase: every clip is 30 fps with a 360 degree shutter, open the whole frame. Scene time
 # runs at 60 eval frames per second times MB_TIMESCALE, so a time scale of 1 is real time at 60 fps.
-CLIP_FPS = 60
-CLIP_ENV = {'MB_TIMESCALE': '1.0', 'MB_SHUTTER': '1.0', 'MB_MSAA': '1', 'MB_SPARSE': '1'}
+CLIP_FPS = 30
+CLIP_ENV = {'MB_TIMESCALE': str(60 / CLIP_FPS), 'MB_SHUTTER': '1.0', 'MB_MSAA': '1', 'MB_SPARSE': '1'}
 # The clips show the new filter with velocity history on, so turning motion blurs along its curve.
 CLIP_NEW = {**CONFIGS['new'], 'MB_HISTORY': '1'}
 SHOWCASE = [
-    # (id, eval scene, first frame, last frame, title, caption)
+    # (id, eval scene, first frame, last frame, title, caption). Frames are counted at 60 fps;
+    # `clip_frames` gives the eval frames that cover the same time at CLIP_FPS.
     ('motion', 'motion', 1, 240, 'Motion graphics', 'Flat 2D shapes under an orthographic camera: a propeller that spins up from rest and back down, sliding bars, a ball bouncing off the edges, a disc in four coloured quadrants that spins up faster still, and a logo sting. Loops every 4 s.'),
-    ('wheel', 'wheel', 1, 240, 'Spinning wheels', 'A Porsche 911 accelerating hard from a standstill, the camera tracking alongside: over 4 s its wheels spin up from still to 99&deg; a frame, shown in the corner, so you can see where each filter gives out.'),
+    ('wheel', 'wheel', 1, 240, 'Spinning wheels', 'A Porsche 911 accelerating from a standstill, the camera tracking alongside: over 4 s its wheels spin up from still to 99&deg; a frame, shown in the corner, so you can see where each filter gives out.'),
     ('tracers', 'tracers', 50, 130, 'Tracers', 'Coloured rounds crossing the sky past a static camera.'),
     ('run', 'run', 20, 100, 'Runner, close up', 'A runner passing just in front of the camera.'),
     ('turn', 'car_turn', 32, 92, 'Car turn', 'A race car cornering at 30 m/s past a static camera.'),
@@ -55,11 +56,25 @@ SHOWCASE = [
 
 # The wheel clip's car accelerates at ROLL_ACCEL from rest (see the eval), its wheels 0.4834 m in
 # radius: each frame is stamped with how far they turn in it.
-ROLL_ACCEL, WHEEL_RADIUS = 12.5, 0.4834
+ROLL_ACCEL, WHEEL_RADIUS = 6.25, 0.4834
 
 
-def wheel_label(f):
-    speed = ROLL_ACCEL * f / CLIP_FPS
+def clip_frames(a, b):
+    """The eval frames that cover 60 fps frames a to b at CLIP_FPS. The eval anchors scene time
+    on the middle of a run of shots, at 60 fps, and steps it by MB_TIMESCALE frames from there,
+    so the middle stays put and the run shrinks around it."""
+    m, h = (a + b) / 2, (b - a) / 2 * CLIP_FPS / 60
+    return math.ceil(m - h), math.floor(m + h)
+
+
+def clip_time(f, a, b):
+    """Scene time in seconds of eval frame f in the run of shots a to b."""
+    m = (a + b) / 2
+    return (m + (f - m) * 60 / CLIP_FPS) / 60
+
+
+def wheel_label(f, a, b):
+    speed = ROLL_ACCEL * max(clip_time(f, a, b), 0.0)
     return f'{math.degrees(speed / WHEEL_RADIUS / CLIP_FPS):.0f}° a frame · {speed * 3.6:.0f} km/h'
 
 
@@ -140,7 +155,7 @@ _inputs = None
 # to any scene. Bump a scene's entry when its code in the eval changes, and EVAL_EPOCH when code
 # every scene shares does (capture, clock, lighting, the camera).
 EVAL_EPOCH = 1
-SCENE_EPOCH = {'motion': 2, 'wheel': 1}
+SCENE_EPOCH = {'motion': 2, 'wheel': 2}
 
 
 def render_key(env):
@@ -232,6 +247,7 @@ def tool(name):
 
 def stage_render(force):
     for cid, scene, a, b, *_ in SHOWCASE:
+        a, b = clip_frames(a, b)
         for cfg in ('old', 'new'):
             d = CACHE / 'frames' / cfg / cid
             env = {**CLIP_ENV, **(CLIP_NEW if cfg == 'new' else CONFIGS[cfg]), 'MB_SCENE': scene, 'MB_SHOTS': f'{a}-{b}'}
@@ -499,6 +515,7 @@ def stage_encode(force):
     media.mkdir(parents=True, exist_ok=True)
     W, H = 1600, 900
     for cid, _, a, b, *_ in SHOWCASE:
+        a, b = clip_frames(a, b)
         for cfg in ('old', 'new'):
             out = media / f'{cid}_{cfg}.mp4'
             # Keyed on the frames themselves: a rebuilt eval that renders a clip the same, as any
@@ -513,7 +530,7 @@ def stage_encode(force):
             for i, f in enumerate(range(a, b + 1)):
                 im = Image.open(CACHE / 'frames' / cfg / cid / f'screenshot-f{f:03d}.png').convert('RGB').resize((W, H), Image.LANCZOS)
                 if cid in CLIP_LABELS:
-                    stamp_label(im, CLIP_LABELS[cid](f))
+                    stamp_label(im, CLIP_LABELS[cid](f, a, b))
                 for k in range(LOOP_REPEAT.get(cid, 1)):
                     im.save(tmp / f'{k * (b - a + 1) + i:04d}.png')
                 if i == 0:
@@ -858,7 +875,7 @@ def stage_html(force):
     # videos is ever loaded.
     for cid, *_ in SHOWCASE:
         Image.open(media / f'{cid}_new.jpg').convert('RGB').resize((320, 180), Image.LANCZOS).save(media / f'{cid}_thumb.jpg', quality=80)
-    picks = [{'id': cid, 'title': title, 'cap': cap, 'period': (b - a + 1) if cid in LOOP_REPEAT else 0}
+    picks = [{'id': cid, 'title': title, 'cap': cap, 'period': (clip_frames(a, b)[1] - clip_frames(a, b)[0] + 1) if cid in LOOP_REPEAT else 0}
              for cid, _, a, b, title, cap in SHOWCASE]
     first = picks[0]
     picker = ''.join(f'<button type="button" role="tab" aria-selected="{"true" if i == 0 else "false"}"><img src="media/{s["id"]}_thumb.jpg" alt="" loading="lazy"><span>{s["title"]}</span></button>'
@@ -923,7 +940,7 @@ def stage_html(force):
 {scenes}
 </div>
 <section>
-<p>Clips are 60 fps with a 360&deg; shutter, open for the whole of each frame, and play at real speed, rendered at 2560&times;1440 with MSAA and no TAA. The new filter runs at 8 samples and half resolution, its defaults, with <code>velocity_history</code> on (see <a href="#spin">Spinning objects</a>). Keys act on the player: <b>s</b> for split, <b>o</b>/<b>n</b> or <b>f</b> to flip, space to pause, &larr; &rarr; to step a frame, [ ] for speed.</p>
+<p>Clips are 30 fps with a 360&deg; shutter, open for the whole of each frame, and play at real speed, rendered at 2560&times;1440 with MSAA and no TAA. The new filter runs at 8 samples and half resolution, its defaults, with <code>velocity_history</code> on (see <a href="#spin">Spinning objects</a>). Keys act on the player: <b>s</b> for split, <b>o</b>/<b>n</b> or <b>f</b> to flip, space to pause, &larr; &rarr; to step a frame, [ ] for speed.</p>
 <h2 id="shutter">Shutter angle and frame rate</h2>
 <p>A camera’s shutter is open for part of each frame: a 180&deg; shutter for half of it. Film is shot at 24 fps with a 180&deg; shutter, which is where the familiar look of motion blur in movies comes from. Blur is how far things move while the shutter is open, so at the same shutter angle, doubling the frame rate halves the blur in each frame. Motion reads the same overall, with each frame sharper and twice as many of them. <code>shutter_angle</code> works the same way: it is the fraction of the frame the shutter is open, and the blur follows each frame’s own motion.</p>
 <p>Unreal Engine instead sizes blur for 30 fps by default (<code>r.MotionBlur.TargetFPS</code>), whatever the frame rate: at 120 fps every frame is blurred as if the shutter stayed open for twice the frame’s own length (a 720&deg; shutter). Below, the feet of the runner in the test scene over {SHUTTER_SPAN * 1000:.0f} ms, slowed down {round(round(SHUTTER_SPAN * 120) * SHUTTER_HOLD / SHUTTER_SPAN)}&times;. At 30 fps the two are the same. At 120 fps, Bevy’s blur covers a quarter as much motion, as each frame does, while the fixed blur keeps the 30 fps smear on four times as many frames.</p>
