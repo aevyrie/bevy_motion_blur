@@ -329,7 +329,7 @@ def stage_shutter(force):
     W = side + 2 * cw + gap
     H = head + 2 * ch + gap
     for i in range(steps):
-        sheet = Image.new('RGB', (W + W % 2, H + H % 2), (8, 26, 46))
+        sheet = Image.new('RGB', (W + W % 2, H + H % 2), (0, 0, 0))
         d = ImageDraw.Draw(sheet)
         for c, label in enumerate(SHUTTER_COLUMNS):
             d.text((side + c * (cw + gap) + 12, 14), label, font=font, fill=(233, 243, 251))
@@ -457,7 +457,7 @@ def stage_gtclip(force):
         h, w = gt.shape[1:3]
         gap = 8
         for i in range(n):
-            sheet = Image.new('RGB', (2 * w + gap, h), (8, 26, 46))
+            sheet = Image.new('RGB', (2 * w + gap, h), (0, 0, 0))
             sheet.paste(Image.fromarray(display(np.asarray(new[i]))), (0, 0))
             sheet.paste(Image.fromarray(display(np.asarray(gt[i]))), (w + gap, 0))
             for k in range(LOOP_REPEAT.get(GTCLIP_SCENE, 1)):
@@ -505,7 +505,7 @@ def propeller_profiles():
 def profile_chart(caption):
     profiles, step = propeller_profiles()
     W, H, L, B, T = 440, 220, 44, 34, 14
-    series = (('Ground truth', '#e9f3fb', ''), ('New', '#f0a050', ''))
+    series = (('Ground truth', 'var(--ink)', ''), ('New', '#f0a050', ''))
     ymax = max(max(v.max() for v in vs) for _, *vs in profiles) * 1.1
     charts = []
     for r, *values in profiles:
@@ -689,7 +689,7 @@ def make_rim_strip(deg, path):
         panels.append((label, load_hdr16(CACHE / 'spin' / str(deg) / cfg / 'screenshot-f060.hdr16')))
     size, g, head = 360, 8, 40
     font = ImageFont.truetype(FONT, 22)
-    strip = Image.new('RGB', (len(panels) * (size + g) - g, size + head), (8, 26, 46))
+    strip = Image.new('RGB', (len(panels) * (size + g) - g, size + head), (0, 0, 0))
     d = ImageDraw.Draw(strip)
     for i, (label, img) in enumerate(panels):
         x0, y0, x1, y1 = box
@@ -874,47 +874,53 @@ def make_sheet(scene, frame, box, path):
 
 
 CSS = r'''
-:root{color-scheme:dark;--bg:#081a2e;--ink:#e9f3fb;--mute:#9fb6cc;--sky:#8fd3ff;--line:#1d3d5e;--card:#0e2f50}
+:root{color-scheme:light dark;--bg:light-dark(#fff,#111113);--ink:light-dark(#111114,#ececee);--dim:light-dark(#5d5d64,#a3a3aa);--line:light-dark(#e3e3e6,#2a2a2f);--panel:light-dark(#f4f4f5,#19191d);--red:light-dark(#cf2418,#ff5b4c);--disp:"Archivo","Arial Narrow",sans-serif;--mute:var(--dim);--sky:var(--red);--card:var(--panel);--axis:light-dark(#b9b9c0,#4a4a52)}
 *{box-sizing:border-box;min-width:0}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
-header,section,.show{max-width:1280px;margin:0 auto;padding:0 28px}
+html{scroll-padding-top:64px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 "Public Sans",system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:var(--disp);font-stretch:125%;font-weight:800;line-height:1.05;margin:0 0 .45em;letter-spacing:-.01em}
+h1{font-size:clamp(34px,5.2vw,64px);max-width:16ch}
+h2{font-size:clamp(28px,3.6vw,46px);max-width:20ch;margin-top:clamp(56px,7vw,110px)}
+h3{font-size:19px;font-stretch:112%;font-weight:600;letter-spacing:0;margin-top:40px}
+code{font:.88em/1.5 "JetBrains Mono",ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+.hero{background:#000;color:#f2f2f2;padding:clamp(36px,6vw,96px) 0 0}
+.hero header,.hero .show{color-scheme:dark;--bg:#111113;--ink:#ececee;--dim:#a3a3aa;--line:#2a2a2f;--panel:#19191d;--red:#ff5b4c}
+header,section,.show{max-width:1240px;margin:0 auto;padding:0 max(5vw,16px)}
 section .chart,section details,section .tw,section figure{max-width:1000px}
-@media (max-width:640px){header,section,.show{padding:0 18px}}
-header{padding-top:36px}
-h1{font-weight:300;font-size:clamp(30px,4.5vw,48px);line-height:1.08;margin:0 0 10px}
-h2{font-weight:600;font-size:clamp(22px,2.6vw,28px);margin:64px 0 10px}
-p{max-width:72ch;margin:0 0 12px;color:var(--mute)}
-p b{color:var(--ink)}
-.lede{font-size:18px}
-.byline{color:var(--mute);font-size:15px;margin:0 0 14px}
-nav{display:flex;gap:18px;padding:10px 0 0;font-size:15px}
-a{color:var(--sky)}
-.show{margin-top:40px}.show.fps{margin-top:24px}
+p{max-width:66ch;margin:0 0 1em}
+.lede{font-size:clamp(17px,1.6vw,20px);max-width:60ch;color:#c8c8cc}
+.byline{color:#a3a3aa;font-size:15px;margin:0 0 18px}
+nav{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 92%,transparent);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+nav .scroll{display:flex;gap:26px;overflow-x:auto;white-space:nowrap;padding:14px max(5vw,16px);max-width:calc(1240px + 10vw);margin:0 auto}
+nav a{flex:none;color:var(--dim);text-decoration:none;font-size:15px;font-weight:500}nav a:hover{color:var(--ink)}
+a{color:var(--red)}
+a:focus-visible,button:focus-visible{outline:2px solid var(--red);outline-offset:3px}
+.show{margin-top:clamp(24px,3vw,40px);padding-bottom:clamp(24px,3vw,40px)}.show.fps{margin-top:24px}
 .chart{margin:18px 0 8px;position:relative}.charthead{margin:28px 0 -6px;font-size:17px;font-weight:600}.chart figcaption{color:var(--mute);font-size:14px;margin-top:4px}
 .legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;color:var(--ink);margin-bottom:6px}
 .legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
 .profiles{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:700px){.profiles{grid-template-columns:1fr}}
-svg.profile{width:100%;height:auto;font-size:12px}svg.profile text{fill:var(--mute)}svg.profile .t{fill:var(--ink);font-size:13px}svg.profile .grid{stroke:var(--line)}svg.profile .axis{stroke:#3a5c7e;stroke-width:2}
+svg.profile{width:100%;height:auto;font-size:12px}svg.profile text{fill:var(--mute)}svg.profile .t{fill:var(--ink);font-size:13px}svg.profile .grid{stroke:var(--line)}svg.profile .axis{stroke:var(--axis);stroke-width:2}
 svg.bars{width:100%;height:auto;display:block}
 svg.bars .grid{stroke:var(--line);stroke-width:1}svg.bars .tick{fill:var(--mute);font-size:13px;text-anchor:middle}
 svg.bars .glabel{fill:var(--ink);font-size:14px;text-anchor:end}
-svg.bars .hit{fill:transparent;cursor:default}svg.bars .hit:hover{fill:rgba(255,255,255,.08)}
+svg.bars .hit{fill:transparent;cursor:default}svg.bars .hit:hover{fill:color-mix(in srgb,var(--ink) 7%,transparent)}
 svg.bars .ytick{fill:var(--mute);font-size:13px;text-anchor:end}svg.bars .elabel{fill:var(--ink);font-size:13px}
 svg.bars .axis{fill:var(--mute);font-size:13px;text-anchor:middle}
 svg.bars .tick.sub{fill:var(--mute);font-size:12px}
-svg.bars .track{stroke:#3a5c7e;stroke-width:2}svg.bars .dot{stroke:var(--bg);stroke-width:2}
-.chart .tip{position:absolute;pointer-events:none;background:#020b16;border:1px solid var(--line);color:var(--ink);font-size:13px;padding:4px 8px;border-radius:6px;white-space:nowrap;transform:translate(-50%,-130%)}
+svg.bars .track{stroke:var(--axis);stroke-width:2}svg.bars .dot{stroke:var(--bg);stroke-width:2}
+.chart .tip{position:absolute;pointer-events:none;background:var(--bg);border:1px solid var(--line);color:var(--ink);font-size:13px;padding:4px 8px;border-radius:6px;white-space:nowrap;transform:translate(-50%,-130%)}
 details.tv summary{cursor:pointer;color:var(--mute);font-size:14px}
 .picker{display:flex;gap:8px;overflow-x:auto;padding:2px 0 12px;scrollbar-width:thin}
 .picker button{flex:0 0 auto;width:150px;padding:0;border:2px solid transparent;border-radius:8px;background:var(--card);color:var(--mute);font:600 13px/1.25 system-ui,sans-serif;cursor:pointer;overflow:hidden;text-align:left}
 .picker button img{display:block;width:100%;aspect-ratio:16/9;object-fit:cover}
 .picker button span{display:block;padding:6px 8px}
-.picker button:hover{color:var(--ink)}.picker button[aria-selected=true]{border-color:#ffa31a;color:var(--ink)}
+.picker button:hover{color:var(--ink)}.picker button[aria-selected=true]{border-color:var(--red);color:var(--ink)}
 .grid2 video{width:100%;display:block;border-radius:8px;background:#000}
 .fpsrow{margin:0 0 22px}.fpsrow .ctl{margin-top:8px;border-radius:10px}.fpsrow h3{margin:0 0 8px}
 .fpsgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
 .fpsgrid figure{margin:0}.fpsgrid video{width:100%;display:block;border-radius:6px;background:#000}
-.fpsgrid figcaption{font-size:13px;color:#9aa6b2;margin-top:4px;text-align:center}
+.fpsgrid figcaption{font-size:13px;color:var(--dim);margin-top:4px;text-align:center}
 @media (max-width:760px){.fpsgrid{grid-template-columns:repeat(2,1fr)}}
 .scene{margin:0 0 64px}
 .scene .txt .num{display:block;font:600 13px/1 system-ui,sans-serif;letter-spacing:.12em;color:var(--sky);margin-bottom:10px}
@@ -931,20 +937,17 @@ details.tv summary{cursor:pointer;color:var(--mute);font-size:14px}
  .scene:not(.hero):nth-child(odd) .txt{order:2;text-align:left}
  .scene.hero .media{width:min(100%,max(720px,calc((100svh - 330px) * 16 / 9)));margin:0 auto}
  .scene.hero .txt{width:min(100%,max(720px,calc((100svh - 330px) * 16 / 9)));margin:0 auto 14px}
- header{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);column-gap:56px;align-items:start}
- header h1{grid-row:span 2}
- header .lede{font-size:16px;margin:6px 0 0}
 }
 .stage{position:relative;aspect-ratio:16/9;overflow:hidden;background:#000;cursor:pointer}
 .stage video{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none}
 .stage .vn{clip-path:inset(0 0 0 var(--cut,50%))}.stage.new .vn{clip-path:none}.stage.old .vn{visibility:hidden}
 .badge{position:absolute;top:14px;padding:6px 16px;border-radius:8px;font:800 clamp(13px,1.6vw,20px)/1.2 system-ui,sans-serif;letter-spacing:.06em;text-transform:uppercase;pointer-events:none;box-shadow:0 2px 10px rgba(0,0,0,.45)}
 .badge.bt{left:14px;background:rgba(20,22,26,.82);color:#e9eef3;text-transform:none;letter-spacing:0}
-.badge.bo{left:14px;background:rgba(20,22,26,.82);color:#d8dde3}.badge.bn{right:14px;background:#ffa31a;color:#1a1000}
+.badge.bo{left:14px;background:rgba(20,22,26,.82);color:#d8dde3}.badge.bn{right:14px;background:#ff5b4c;color:#fff}
 .stage.old .badge.bn,.stage.new .badge.bo{display:none}
 .stage.new .badge.bn{right:auto;left:14px}
 .divider{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:rgba(255,255,255,.85);box-shadow:0 0 4px rgba(0,0,0,.5);pointer-events:none}
-.divider::after{content:'';position:absolute;top:50%;left:50%;width:28px;height:28px;margin:-14px 0 0 -14px;border-radius:50%;background:rgba(8,26,46,.85);border:2px solid rgba(255,255,255,.85)}
+.divider::after{content:'';position:absolute;top:50%;left:50%;width:28px;height:28px;margin:-14px 0 0 -14px;border-radius:50%;background:rgba(0,0,0,.8);border:2px solid rgba(255,255,255,.85)}
 .stage.old .divider,.stage.new .divider{display:none}
 .stage.split{cursor:ew-resize;touch-action:pan-y}
 .tw{overflow-x:auto}
@@ -953,23 +956,22 @@ table{border-collapse:collapse;font-size:15px;min-width:520px;margin:8px 0 12px}
 th{color:var(--mute);font-weight:600;text-align:right;padding:6px 12px}
 td{text-align:right;padding:6px 12px;border-top:1px solid var(--line)}
 th:first-child,td:first-child{text-align:left}
-td.best{color:var(--sky);font-weight:700}
+td.best{color:var(--red);font-weight:700}
 table.lineage td{text-align:left;vertical-align:top}table.lineage td:last-child{color:var(--mute);min-width:240px}table.lineage th{text-align:left}
 figure{margin:16px 0}
 figure img{display:block;width:100%;height:auto;border-radius:4px}
 figcaption{color:var(--mute);font-size:14px;margin-top:6px;max-width:80ch}
-ul{color:var(--mute);max-width:72ch;padding-left:20px}
-li{margin:0 0 8px}
-footer{max-width:1100px;margin:60px auto 110px;padding:16px 20px 0;border-top:1px solid var(--line);color:var(--mute);font-size:13px}
-footer{margin-bottom:40px}
+ul{max-width:66ch;padding-left:1.1em}
+li{margin:0 0 .6em}li::marker{color:var(--red)}
+footer{background:#000;color:#a3a3aa;font-size:14px;margin-top:clamp(56px,7vw,110px);padding:32px max(5vw,16px)}footer a{color:#fff}
 .ctl{display:flex;align-items:center;gap:4px;padding:6px 8px;background:var(--card);font:600 13px/1 system-ui,sans-serif}
 .ctl button,.ctl select{font:inherit;min-width:34px;min-height:32px;padding:0 9px;border-radius:999px;border:0;background:transparent;color:var(--ink);cursor:pointer}
-.ctl button:hover,.ctl select:hover{background:rgba(143,211,255,.15)}
-.ctl button[aria-pressed=true]{background:#e9eef3;color:#0b1a29}
-.ctl button[data-show=new][aria-pressed=true]{background:#ffa31a;color:#1a1000}
-.ctl select{background:rgba(143,211,255,.08);padding:0 6px}
+.ctl button:hover,.ctl select:hover{background:color-mix(in srgb,var(--ink) 12%,transparent)}
+.ctl button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.ctl button[data-show=new][aria-pressed=true]{background:#ff5b4c;color:#fff}
+.ctl select{background:color-mix(in srgb,var(--ink) 6%,transparent);padding:0 6px}
 .ctl select option{background:var(--bg)}
-.ctl input[type=range]{flex:1;min-width:60px;accent-color:var(--sky);margin:0 6px;cursor:pointer}
+.ctl input[type=range]{flex:1;min-width:60px;accent-color:var(--red);margin:0 6px;cursor:pointer}
 .ctl .fr{color:var(--mute);font-variant-numeric:tabular-nums;min-width:52px;text-align:right}
 .ctl .sep{width:1px;align-self:stretch;margin:4px 3px;background:var(--line)}
 .ctl .ab{display:flex;gap:2px}
@@ -1136,6 +1138,18 @@ def html_attr(s):
     return s.replace('&', '&amp;').replace("'", '&#39;').replace('<', '&lt;')
 
 
+def export_site():
+    """Copies the page and the media it references to report/site, which GitHub Pages serves."""
+    site = HERE / 'site'
+    page = (OUT / 'index.html').read_text()
+    shutil.rmtree(site, ignore_errors=True)
+    (site / 'media').mkdir(parents=True)
+    (site / 'index.html').write_text(page)
+    for ref in sorted(set(re.findall(r'media/[\w./-]+', page))):
+        shutil.copy2(OUT / ref, site / ref)
+    log(f'site: {len(list((site / "media").iterdir()))} media files')
+
+
 def stage_html(force):
     media = OUT / 'media'
     media.mkdir(parents=True, exist_ok=True)
@@ -1208,19 +1222,22 @@ def stage_html(force):
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>State-of-the-art motion blur for Bevy</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@300;400;600;700&display=swap" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@112,600;125,800&family=Public+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
 <style>{CSS}</style>
 </head>
 <body>
+<div class="hero">
 <header>
 <h1>State-of-the-art motion blur for Bevy</h1>
 <p class="byline">Aevyrie Roessler &middot; December 19, 2026</p>
-<p class="lede">I&rsquo;ve built a new motion blur for Bevy on the work behind today&rsquo;s best real-time blur, the reconstruction filters used in Unreal Engine 5 and Call of Duty, and tried to address some of the artifacts that remain in it, starting with spinning objects, which blur along curves here instead of straight lines. Throughout, I&rsquo;ve aimed to keep it friendly to the people playing: blur from turning or moving the camera can be turned down on its own (<a href="#camera">Camera motion</a>), and blur follows each frame&rsquo;s real exposure, so a higher frame rate gives a clearer image (<a href="#shutter">Shutter angle</a>). Bevy’s current motion blur can only smear a moving object inside its own outline. The new filter, a Guertin 2014 reconstruction filter with Unreal 5–style velocity scatter, blurs it out over whatever is behind it. Pick a scene below: the player shows the old filter left of the divider and the new one right of it, on the same frames. Drag the divider, or pick <b>Old</b> or <b>New</b> under it to see either whole and click it to flip.</p>
-<nav><a href="#outline">Reconstruction</a><a href="#accuracy">Error</a><a href="#spin">Spinning wheels</a><a href="#camera">Camera motion</a><a href="#shutter">Shutter angle</a><a href="#perf">Performance</a><a href="#limits">Limits</a></nav>
+<p class="lede">I&rsquo;ve built a new motion blur for Bevy on the work behind today&rsquo;s best real-time blur, the reconstruction filters used in Unreal Engine 5 and Call of Duty, and tried to address some of the artifacts that remain in it, starting with spinning objects, which blur along curves here instead of straight lines. Throughout, I&rsquo;ve aimed to keep it friendly to the people playing: blur from turning or moving the camera can be turned down on its own (<a href="#camera">Camera motion</a>), and blur follows each frame&rsquo;s real exposure, so a higher frame rate gives a clearer image (<a href="#shutter">Shutter angle</a>). It is also faster than the blur it replaces: up to 1.9&times; when part of the screen moves, and no slower when all of it does (<a href="#perf">Performance</a>). Bevy’s current motion blur can only smear a moving object inside its own outline. The new filter, a Guertin 2014 reconstruction filter with Unreal 5–style velocity scatter, blurs it out over whatever is behind it. Pick a scene below: the player shows the old filter left of the divider and the new one right of it, on the same frames. Drag the divider, or pick <b>Old</b> or <b>New</b> under it to see either whole and click it to flip.</p>
 </header>
 <div class="show">
 {scenes}
 </div>
+</div>
+<nav><div class="scroll"><a href="#outline">Reconstruction</a><a href="#accuracy">Error</a><a href="#spin">Spinning wheels</a><a href="#camera">Camera motion</a><a href="#shutter">Shutter angle</a><a href="#perf">Performance</a><a href="#limits">Limits</a></div></nav>
 <section>
 <p>I rendered every clip at 30 fps with a 360&deg; shutter, open for the whole of each frame, and they play at real speed, at 2560&times;1440 with MSAA and no TAA. The new filter runs at its defaults: 8 samples, half resolution and velocity history (introduced <a href="#spin">below</a>). Keys act on the player: <b>s</b> for split, <b>o</b>/<b>n</b> or <b>f</b> to flip, space to pause, &larr; &rarr; to step a frame, [ ] for speed.</p>
 <h2 id="outline">Blur that leaves the outline</h2>
@@ -1306,6 +1323,7 @@ for(const fig of document.querySelectorAll('figure.chart')){{
 '''
     (OUT / 'index.html').write_text(html)
     log(f'wrote {OUT / "index.html"}')
+    export_site()
 
 
 STAGES = {'render': stage_render, 'shutter': stage_shutter, 'camera': stage_camera, 'gt': stage_gt, 'gtclip': stage_gtclip, 'score': stage_score, 'spin': stage_spin, 'timing': stage_timing,

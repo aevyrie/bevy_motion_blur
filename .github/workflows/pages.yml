@@ -1,0 +1,33 @@
+# Publishes the report to GitHub Pages whenever it changes on main. report/build.py renders it
+# locally (it needs a GPU) and writes the page and the media it uses to report/site.
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths: [report/site/**, .github/workflows/pages.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: report/site
+      - id: deployment
+        uses: actions/deploy-pages@v4
