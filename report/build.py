@@ -160,7 +160,7 @@ _inputs = None
 # to any scene. Bump a scene's entry when its code in the eval changes, and EVAL_EPOCH when code
 # every scene shares does (capture, clock, lighting, the camera).
 EVAL_EPOCH = 1
-SCENE_EPOCH = {'motion': 3, 'wheel': 2, 'test': 4, 'disc': 2}
+SCENE_EPOCH = {'motion': 4, 'wheel': 2, 'test': 4, 'disc': 2}
 
 
 def render_key(env):
