@@ -2923,15 +2923,20 @@ fn spawn_disc(
             let v = (y as f32 + 0.5) / N as f32 * 2.0 - 1.0;
             let r = (u * u + v * v).sqrt();
             let a = v.atan2(u).rem_euclid(TAU);
-            let sector = (a / TAU * 16.0) as u32;
-            let ring = (r * 6.0) as u32;
-            let spoke = (a < 0.012 / r.max(0.05)) && r > 0.1;
-            let c: [u8; 4] = if spoke {
-                [235, 60, 50, 255]
-            } else if (sector + ring) % 2 == 0 {
-                [235, 238, 245, 255]
+            // The quadrant disc of the `motion` scene, scaled to this disc: amber and teal
+            // quadrants, a white ring near the rim and a ring of twelve coral dots inside it.
+            let dot = (0..12).any(|k| {
+                let d = TAU * k as f32 / 12.0;
+                (u - 0.7 * ops::cos(d)).hypot(v - 0.7 * ops::sin(d)) < 0.0625
+            });
+            let c: [u8; 4] = if (0.8625..0.9375).contains(&r) {
+                [242, 245, 255, 255]
+            } else if dot {
+                [255, 92, 77, 255]
+            } else if (a / (TAU / 4.0)) as u32 % 2 == 0 {
+                [255, 184, 38, 255]
             } else {
-                [30, 60, 140, 255]
+                [38, 217, 191, 255]
             };
             data.extend_from_slice(&c);
         }

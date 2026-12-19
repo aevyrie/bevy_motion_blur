@@ -132,7 +132,7 @@ SPIN_SPEEDS = [99, 48, 24, 12]  # degrees a frame; the sheet shows the first
 SPIN_CENTER, SPIN_RADIUS = (1280.0, 720.0), 608.0  # 3.8 of the 9 units the view is tall
 SPIN_CONFIGS = [('old', 'Old', CONFIGS['old']), ('nohist', 'New, no velocity history', CONFIGS['nohist']),
                 ('new', 'New (default)', CONFIGS['new'])]
-SPIN_CROP = (1280, 720, 1980, 1420)  # the lower right quarter of the disc, rim included
+SPIN_CROP = (0, 0, 2560, 1440)  # the whole frame
 
 # GPU timing: median over 400 frames.
 # Each configuration is timed this many times; the lowest median is kept.
@@ -160,7 +160,7 @@ _inputs = None
 # to any scene. Bump a scene's entry when its code in the eval changes, and EVAL_EPOCH when code
 # every scene shares does (capture, clock, lighting, the camera).
 EVAL_EPOCH = 1
-SCENE_EPOCH = {'motion': 3, 'wheel': 2, 'test': 4}
+SCENE_EPOCH = {'motion': 3, 'wheel': 2, 'test': 4, 'disc': 2}
 
 
 def render_key(env):
@@ -436,7 +436,7 @@ def stage_spin(force):
         base = {**SPIN_ENV, 'MB_SPIN': str(deg)}
         gt = CACHE / 'spin' / str(deg) / 'gt'
         n = max(64, 2 * deg)
-        key = json.dumps([base, 'rotated', n, SPIN_CENTER, SPIN_RADIUS], sort_keys=True)
+        key = json.dumps([base, 'rotated', n, SPIN_CENTER, SPIN_RADIUS, SCENE_EPOCH.get('disc', 1)], sort_keys=True)
         if force or not stamp_ok(gt, key):
             t0 = time.time()
             sharp_file = gt / 'sharp' / 'screenshot-f060.hdr16'
@@ -473,18 +473,18 @@ def spin_rmse(deg, cfg):
 def make_spin_sheet(deg, path):
     """Ground truth and the three configurations on the disc, two by two."""
     x0, y0, x1, y1 = SPIN_CROP
-    font = ImageFont.truetype(FONT, 26)
+    font = ImageFont.truetype(FONT, 44)
     panels = [('Ground truth', load_acc(CACHE / 'spin' / str(deg) / 'gt' / 'f060.acc'))]
     for cfg, label, _ in SPIN_CONFIGS:
         panels.append((f'{label} ({spin_rmse(deg, cfg):.1f})', load_hdr16(CACHE / 'spin' / str(deg) / cfg / 'screenshot-f060.hdr16')))
-    s, g = 0.75, 8
+    s, g = 1.0, 8
     w, h = int((x1 - x0) * s), int((y1 - y0) * s)
     sheet = Image.new('RGB', (w * 2 + g, h * 2 + g), (10, 37, 64))
     for i, (label, a) in enumerate(panels):
         t = Image.fromarray(display(a[y0:y1, x0:x1])).resize((w, h), Image.LANCZOS)
         d = ImageDraw.Draw(t)
-        d.rectangle((0, 0, w, 40), fill=(10, 37, 64))
-        d.text((12, 6), label, font=font, fill=(255, 255, 255))
+        d.rectangle((0, 0, w, 64), fill=(10, 37, 64))
+        d.text((16, 10), label, font=font, fill=(255, 255, 255))
         sheet.paste(t, ((i % 2) * (w + g), (i // 2) * (h + g)))
     sheet.save(path, quality=88)
 
@@ -1018,8 +1018,8 @@ def stage_html(force):
 {sheets}
 <h2 id="spin">Spinning objects</h2>
 <p>Motion vectors give where each pixel was a frame ago, not the path it took there, so the blur runs along the straight line between the two. On something turning quickly that line cuts across each arc: the rim of a spinning wheel smears outward into a polygon instead of staying round. With <code>velocity_history</code> on, the filter keeps each pixel’s motion and depth from the two frames before, fits a circle in 3D through the point’s last three positions, and blurs along that circle as it appears on screen, so a wheel seen at a slant blurs along its ellipse. Where those positions are missing because something has just passed in front, it takes the turn of the surface around the pixel instead: how the lines to its neighbours turned within the surface’s plane. Velocity history is on by default.</p>
-<p>Below, a disc with a polar checker spins at a constant {SPIN_SPEEDS[0]}&deg; a frame, with a 360&deg; shutter; ground truth averages 32 instants across it, scored as above. The truth is a set of even rings inside a sharp rim: the disc turns within its own outline. The old filter can’t blur past that outline, so its rim stays sharp, but inside it the checker blurs into swirls. Without velocity history, the new filter blurs in straight lines that leave the circle and throw streaks outward, and scores worst. With it, its default, the checker blurs into the rings the truth shows, though the rim blurs outward where the truth stays sharp. The table gives all four speeds.</p>
-<figure><img src="media/spin_{SPIN_SPEEDS[0]}.jpg" alt="Ground truth, old filter, new filter without velocity history and new filter at its defaults on the spinning disc, two by two." loading="lazy"><figcaption>Spinning disc at {SPIN_SPEEDS[0]}&deg; a frame, its lower right quarter. Scores are for the whole frame.</figcaption></figure>
+<p>Below, the quadrant disc from the motion graphics clip spins at a constant {SPIN_SPEEDS[0]}&deg; a frame, with a 360&deg; shutter; ground truth averages {max(64, 2 * SPIN_SPEEDS[0])} instants across it, scored as above. In the truth the quadrants blur into a soft fan of colour, and the white ring and the ring of dots into clean bands, all inside a sharp rim: the disc turns within its own outline. The old filter can’t blur past that outline, so its rim stays sharp, but inside it the quadrants blur into swirls. Without velocity history, the new filter blurs in straight lines that leave the circle and throw streaks outward, and scores worst. With it, its default, the quadrants, ring and dots blur into the bands the truth shows, though the rim blurs outward where the truth stays sharp. The table gives all four speeds.</p>
+<figure><a href="media/spin_{SPIN_SPEEDS[0]}.jpg"><img src="media/spin_{SPIN_SPEEDS[0]}.jpg" alt="Ground truth, old filter, new filter without velocity history and new filter at its defaults on the spinning disc, two by two." loading="lazy"></a><figcaption>Spinning disc at {SPIN_SPEEDS[0]}&deg; a frame, full frame. Click to view at full resolution.</figcaption></figure>
 <div class="tw"><table>
 <thead><tr><th>Disc speed</th>{''.join(f'<th>{label}</th>' for _, label, _ in SPIN_CONFIGS)}</tr></thead>
 <tbody>{spin_rows}</tbody></table></div>
