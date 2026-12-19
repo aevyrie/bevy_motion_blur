@@ -1176,14 +1176,14 @@ def stage_html(force):
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Motion blur that follows the motion</title>
+<title>Wheels that actually spin: rebuilding Bevy’s motion blur</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@300;400;600;700&display=swap" rel="stylesheet">
 <style>{CSS}</style>
 </head>
 <body>
 <header>
-<h1>Motion blur that follows the motion</h1>
+<h1>Wheels that actually spin: rebuilding Bevy’s motion blur</h1>
 <p class="lede">Bevy’s current motion blur can only smear a moving object inside its own outline. The new filter, a Guertin 2014 reconstruction filter with Unreal 5–style velocity scatter, blurs it out over whatever is behind it. Pick a scene below: the player shows the old filter left of the divider and the new one right of it, on the same frames. Drag the divider, or pick <b>Old</b> or <b>New</b> under it to see either whole and click it to flip.</p>
 <nav><a href="#shutter">Shutter angle</a><a href="#accuracy">Error</a><a href="#gtclip">In motion</a><a href="#spin">Spinning objects</a><a href="#perf">Performance</a><a href="#how">How it works</a><a href="#limits">Limits</a></nav>
 </header>
