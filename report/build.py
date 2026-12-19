@@ -1306,7 +1306,7 @@ def stage_html(force):
 <ul>
 <li><b>Speeding up or slowing down.</b> The blur assumes each point moves at a steady speed during the frame. A foot that stops at the end of a step, for example, gets a blur that is too long or too short.</li>
 <li><b>Many directions in one spot.</b> Each pixel blurs along at most two directions of motion. Where more cross, such as between the blades of a fast propeller, the blur can break into straight bars instead of smooth fans.</li>
-<li><b>Very fast spins.</b> Anything turning more than half a turn per frame can&rsquo;t be tracked from frame to frame, so its blur curves the wrong way.</li>
+<li><b>Very fast spins.</b> Past half a turn per frame, a spin looks the same as a slower one going the other way, like a wagon wheel on film. The blur still follows the right circle, but can come out too short: a wheel turning 350&deg; a frame gets the blur of one turning 10&deg;.</li>
 <li><b>Hidden objects.</b> Only what&rsquo;s visible in the frame can be blurred. A tracer that is behind a pillar at that instant leaves no streak.</li>
 <li><b>Grain.</b> With the default 8 samples, some noise shows where a fast object&rsquo;s blur fades out. TAA removes only part of it.</li>
 </ul>
