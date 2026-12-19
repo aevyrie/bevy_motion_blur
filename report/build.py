@@ -421,23 +421,26 @@ def stage_gtclip(force):
         shutil.rmtree(work, ignore_errors=True)
         gt_stamp.write_text(gt_key)
         log(f'gtclip ground truth: {n} frames x {GTCLIP_SUBFRAMES} in {time.time() - t0:.0f}s')
-    # The new filter through the same HDR capture, with bloom off like the ground truth.
-    env = {**base, **CLIP_NEW, 'MB_SHUTTER': CLIP_ENV['MB_SHUTTER']}
-    key = render_key(env)
-    stamp = d / 'new.stamp'
-    if force or not (stamp.exists() and stamp.read_text() == key):
+    # The new filter through the same HDR capture, with bloom off like the ground truth: at its
+    # defaults, and without velocity history.
+    for name, cfg in (('new', CLIP_NEW), ('nohist', CONFIGS['nohist'])):
+        env = {**base, **cfg, 'MB_SHUTTER': CLIP_ENV['MB_SHUTTER']}
+        key = render_key(env)
+        stamp = d / f'{name}.stamp'
+        if not force and stamp.exists() and stamp.read_text() == key:
+            continue
         shutil.rmtree(work, ignore_errors=True)
         run_eval(work, env, last_file=f'screenshot-f{b:03d}.hdr16')
-        new = None
+        frames = None
         for i, f in enumerate(range(a, b + 1)):
             frame = half_res(load_hdr16(work / f'screenshot-f{f:03d}.hdr16'))
-            if new is None:
-                new = np.lib.format.open_memmap(d / 'new.npy', 'w+', np.float32, (n,) + frame.shape)
-            new[i] = frame
-        new.flush()
+            if frames is None:
+                frames = np.lib.format.open_memmap(d / f'{name}.npy', 'w+', np.float32, (n,) + frame.shape)
+            frames[i] = frame
+        frames.flush()
         shutil.rmtree(work, ignore_errors=True)
         stamp.write_text(key)
-        log('gtclip new filter rendered')
+        log(f'gtclip {name} rendered')
 
     gt = np.load(d / 'gt.npy', mmap_mode='r')
     new = np.load(d / 'new.npy', mmap_mode='r')
@@ -501,10 +504,11 @@ def propeller_profiles():
 def profile_chart(caption):
     profiles, step = propeller_profiles()
     W, H, L, B, T = 440, 220, 44, 34, 14
-    series = (('Ground truth', 'gt', '#e9f3fb'), ('New', 'new', '#f0a050'))
-    ymax = max(max(g.max(), n.max()) for _, g, n in profiles) * 1.1
+    series = (('Ground truth', '#e9f3fb', ''), ('New', '#f0a050', ''))
+    ymax = max(max(v.max() for v in vs) for _, *vs in profiles) * 1.1
     charts = []
-    for r, g, nw in profiles:
+    for r, *values in profiles:
+        g = values[0]
         m = len(g)
         span = m * step
         def path(v):
@@ -512,15 +516,48 @@ def profile_chart(caption):
             return 'M' + ' L'.join(f'{x:.1f},{y:.1f}' for x, y in pts)
         ticks = ''.join(f'<line x1="{L + (W - L - 8) * (t + span / 2) / span:.1f}" x2="{L + (W - L - 8) * (t + span / 2) / span:.1f}" y1="{T}" y2="{H - B}" class="grid"/><text x="{L + (W - L - 8) * (t + span / 2) / span:.1f}" y="{H - B + 18}" text-anchor="middle">{t:+.0f}&deg;</text>'
                         for t in range(-int(span // 2) + 20, int(span // 2), 20))
-        lines = ''.join(f'<path d="{path(v)}" fill="none" stroke="{col}" stroke-width="2"/>' for (_, _, col), v in zip(series, (g, nw)))
+        lines = ''.join(f'<path d="{path(v)}" fill="none" stroke="{col}" stroke-width="2" stroke-dasharray="{dash or "none"}"/>' for (_, col, dash), v in reversed(list(zip(series, values))))
         charts.append(f'<svg viewBox="0 0 {W} {H}" class="profile" role="img" aria-label="Blade coverage across the blur, {r:g} units from the hub">'
                       f'<text x="{L}" y="{T - 2}" class="t">{r:g} unit{"" if r == 1 else "s"} from the hub</text>{ticks}'
                       f'<line x1="{L}" x2="{W - 8}" y1="{H - B}" y2="{H - B}" class="axis"/>{lines}</svg>')
-    legend = ''.join(f'<span><i style="background:{col}"></i>{name}</span>' for name, _, col in series)
-    rows = ''.join(f'<tr><td>{r:g}</td><td>{g.max():.2f}</td><td>{n.max():.2f}</td><td>{(g > 0.02).sum() * step:.0f}&deg;</td><td>{(n > 0.02).sum() * step:.0f}&deg;</td></tr>' for r, g, n in profiles)
-    table = ('<details class="tv"><summary>Table</summary><div class="tw"><table><thead><tr><th>Radius (units)</th><th>Peak, ground truth</th><th>Peak, new</th>'
-             f'<th>Width, ground truth</th><th>Width, new</th></tr></thead><tbody>{rows}</tbody></table></div></details>')
+    legend = ''.join(f'<span><i style="background:{"repeating-linear-gradient(90deg," + col + " 0 4px,transparent 4px 6px)" if dash else col};height:3px;vertical-align:4px"></i>{name}</span>' for name, col, dash in series)
+    rows = ''.join(f'<tr><td>{r:g}</td>' + ''.join(f'<td>{v.max():.2f}</td>' for v in vs) + ''.join(f'<td>{(v > 0.02).sum() * step:.0f}&deg;</td>' for v in vs) + '</tr>' for r, *vs in profiles)
+    table = ('<details class="tv"><summary>Table</summary><div class="tw"><table><thead><tr><th>Radius (units)</th>' + ''.join(f'<th>Peak, {name[0].lower() + name[1:]}</th>' for name, _, _ in series) + ''.join(f'<th>Width, {name[0].lower() + name[1:]}</th>' for name, _, _ in series) + '</tr></thead><tbody>{rows}</tbody></table></div></details>')
     return f'<figure class="chart"><div class="legend">{legend}</div><div class="profiles">{"".join(charts)}</div><figcaption>{caption}</figcaption></figure>{table}'
+
+
+def gtclip_error_chart(caption):
+    """Error from the ground truth over the motion clip, frame by frame, with velocity history and
+    without: the same colour, the second dashed."""
+    d = CACHE / 'gtclip'
+    gt = np.load(d / 'gt.npy', mmap_mode='r')
+    runs = [('New', np.load(d / 'new.npy', mmap_mode='r'), ''), ('New, no velocity history', np.load(d / 'nohist.npy', mmap_mode='r'), '6 4')]
+    color = '#f0a050'
+    n = gt.shape[0]
+    truth = [display(np.asarray(gt[i])).astype(np.float32) for i in range(n)]
+    errors = [[float(np.sqrt(((display(np.asarray(frames[i])).astype(np.float32) - truth[i]) ** 2).mean())) for i in range(n)] for _, frames, _ in runs]
+    seconds = n / CLIP_FPS
+    W, H, L, R, T, B = 900, 300, 60, 16, 14, 40
+    top_v = max(max(e) for e in errors)
+    step = next(v for v in (1, 2, 5, 10, 20) if top_v / v <= 5)
+    ymax = step * math.ceil(top_v / step)
+    x = lambda i: L + (W - L - R) * i / (n - 1)
+    y = lambda v: T + (H - T - B) * (1 - v / ymax)
+    out = [f'<svg viewBox="0 0 {W} {H}" class="profile" role="img" aria-label="Error from ground truth over the motion graphics clip">']
+    for k in range(int(ymax / step) + 1):
+        out.append(f'<line x1="{L}" x2="{W - R}" y1="{y(k * step):.1f}" y2="{y(k * step):.1f}" class="grid"/><text x="{L - 8}" y="{y(k * step) + 4:.1f}" text-anchor="end">{k * step:g}</text>')
+    for t in range(int(seconds) + 1):
+        xi = x(min(t * CLIP_FPS, n - 1))
+        out.append(f'<text x="{xi:.1f}" y="{H - B + 20}" text-anchor="middle">{t} s</text>')
+    out.append(f'<line x1="{L}" x2="{W - R}" y1="{H - B}" y2="{H - B}" class="axis"/>')
+    for (_, _, dash), e in zip(runs, errors):
+        pts = ' L'.join(f'{x(i):.1f},{y(v):.1f}' for i, v in enumerate(e))
+        out.append(f'<path d="M{pts}" fill="none" stroke="{color}" stroke-width="2" stroke-dasharray="{dash or "none"}"/>')
+    out.append('</svg>')
+    legend = ''.join(f'<span><i style="background:{"repeating-linear-gradient(90deg," + color + " 0 4px,transparent 4px 6px)" if dash else color};height:3px;vertical-align:4px"></i>{name}</span>' for name, _, dash in runs)
+    rows = ''.join(f'<tr><td>{name}</td><td>{statistics.mean(e):.1f}</td><td>{max(e):.1f}</td></tr>' for (name, _, _), e in zip(runs, errors))
+    table = f'<details class="tv"><summary>Table</summary><div class="tw"><table><thead><tr><th>Filter</th><th>Mean error</th><th>Worst frame</th></tr></thead><tbody>{rows}</tbody></table></div></details>'
+    return f'<figure class="chart"><div class="legend">{legend}</div>{"".join(out)}<figcaption>{caption}</figcaption></figure>{table}', errors
 
 
 def stage_score(force):
@@ -885,6 +922,7 @@ details.tv summary{cursor:pointer;color:var(--mute);font-size:14px}
 .stage.old .divider,.stage.new .divider{display:none}
 .stage.split{cursor:ew-resize;touch-action:pan-y}
 .tw{overflow-x:auto}
+svg.diagram{width:100%;height:auto;display:block;color:var(--ink);font-family:inherit}svg.diagram text{fill:currentColor;font-size:13px}svg.diagram .h{font-weight:600;font-size:14px}svg.diagram .s{fill:var(--mute);font-size:12px}svg.diagram .streak{fill:currentColor;opacity:.18}
 table{border-collapse:collapse;font-size:15px;min-width:520px;margin:8px 0 12px}
 th{color:var(--mute);font-weight:600;text-align:right;padding:6px 12px}
 td{text-align:right;padding:6px 12px;border-top:1px solid var(--line)}
@@ -1138,14 +1176,14 @@ def stage_html(force):
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Bevy motion blur: old vs new</title>
+<title>Motion blur that follows the motion</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@300;400;600;700&display=swap" rel="stylesheet">
 <style>{CSS}</style>
 </head>
 <body>
 <header>
-<h1>Bevy motion blur, old vs new</h1>
+<h1>Motion blur that follows the motion</h1>
 <p class="lede">Bevy’s current motion blur can only smear a moving object inside its own outline. The new filter, a Guertin 2014 reconstruction filter with Unreal 5–style velocity scatter, blurs it out over whatever is behind it. Pick a scene below: the player shows the old filter left of the divider and the new one right of it, on the same frames. Drag the divider, or pick <b>Old</b> or <b>New</b> under it to see either whole and click it to flip.</p>
 <nav><a href="#shutter">Shutter angle</a><a href="#accuracy">Error</a><a href="#gtclip">In motion</a><a href="#spin">Spinning objects</a><a href="#perf">Performance</a><a href="#how">How it works</a><a href="#limits">Limits</a></nav>
 </header>
@@ -1166,8 +1204,9 @@ def stage_html(force):
 <tbody>{''.join(rows)}</tbody></table></div></details>
 {sheets}
 <h2 id="gtclip">In motion, against ground truth</h2>
-<p>The motion graphics clip again, with its ground truth beside it: each frame rendered without blur at {GTCLIP_SUBFRAMES} instants across the 360&deg; shutter and averaged in HDR, with bloom off in both.</p>
+<p>The motion graphics clip again, with its ground truth beside it: each frame rendered without blur at {GTCLIP_SUBFRAMES} instants across the 360&deg; shutter and averaged in HDR, with bloom off in both. The quadrant disc spins up to 108&deg; a frame and back down twice in the loop. Velocity history fits each point&rsquo;s turn from its last three positions, so the disc blurs along its circles at every speed. Without it, each point blurs along the straight line between where it was and where it is, which cuts across the disc more and more as it spins faster.</p>
 <figure class="grid2"><video src="media/gtclip.mp4" poster="media/gtclip.jpg" controls loop muted playsinline preload="metadata"></video><figcaption>Left: new filter. Right: ground truth.</figcaption></figure>
+{gtclip_error_chart('Error (RMSE, 0&ndash;255) from the ground truth for every frame of the clip. Error without velocity history peaks while the disc spins fastest.')[0]}
 {profile_chart('How much of the time a blade covers each point across one blade&rsquo;s blur, at the propeller&rsquo;s fastest frame, at two distances from the hub. A blade covers a point for part of the frame, so the blur ramps up over a blade&rsquo;s width and is flat where the blade passed over the point throughout. Angles are from the middle of the blur.')}
 <h2 id="spin">Spinning objects</h2>
 <p>Motion vectors give where each pixel was a frame ago, not the path it took there, so the blur runs along the straight line between the two. On something turning quickly that line cuts across each arc: the rim of a spinning wheel smears outward into a polygon instead of staying round. Other engines blur the same way and show the same artifact. Unreal’s documentation notes that its motion blur goes wrong on wheels that turn quickly, and suggests a <a href="https://docs.unrealengine.com/4.27/en-US/RenderingAndGraphics/Materials/HowTo/RadialMotionBlur">radial blur material</a> instead. Users report it on vehicle wheels in <a href="https://forums.unrealengine.com/t/wheels-of-vehicles-have-wierd-motion-blur/311842">Unreal</a> and in <a href="https://discussions.unity.com/t/hdrp-wheel-motion-vector/812408">Unity HDRP</a>. Velocity history fixes this in the filter itself, for anything that spins, with no per-object setup such as special materials or extra wheel meshes. With <code>velocity_history</code> on, the filter keeps each pixel’s motion and depth from the two frames before, fits a circle in 3D through the point’s last three positions, and blurs along that circle as it appears on screen, so a wheel seen at a slant blurs along its ellipse. Where those positions are missing because something has just passed in front, it takes the turn of the surface around the pixel instead: how the lines to its neighbours turned within the surface’s plane. Velocity history is on by default.</p>
@@ -1179,7 +1218,8 @@ def stage_html(force):
 <p>The <a href="#player" data-scene="wheel">spinning wheels</a> clip at the top shows the same on a car: its wheels spin up from still to 99&deg; a frame over 4 s, with the speed in the corner of each frame, so you can find where each filter gives out.</p>
 <p>It costs 0.3&ndash;0.7 ms a frame at 2560&times;1440 on the M5 MacBook Air, about a third of the blur’s cost, most of it in reading back the previous motion, and 15 MB of memory. Turned off, none of it is compiled in. In the scenes above where little turns by more than a few degrees a frame, it changes the error by under 3%.</p>
 <h2 id="camera">Camera motion</h2>
-<p>Blur from the camera’s own motion can be turned down apart from the motion of objects. <code>camera_rotation_blur</code> scales the blur from the camera turning: at 0, turning to follow the jet leaves the ground and sky sharp. <code>camera_translation_blur</code> scales the blur from the camera moving: at 0, tracking alongside the car leaves the ground sharp while its wheels still blur. Turning the view is the motion players most often find uncomfortable to see blurred. Both default to 1.</p>
+<p>Many players turn motion blur off because the whole screen smears whenever they turn the view, which makes it hard to see while looking around. Blurring moving objects is a different matter: it makes their motion look smoother, and it doesn’t get in the way when the player turns. Engines are starting to separate the two. The community <a href="https://github.com/sphynx-owner/Godot-Motion-Blur-Addon">Godot Motion Blur Addon</a> has separate multipliers for camera rotation, camera movement and object movement, and suggests lowering camera rotation so players don&rsquo;t feel sick when looking around. Unity HDRP has a <a href="https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@16.0/manual/Post-Processing-Motion-Blur.html">Camera Motion Blur</a> toggle, and URP has a <a href="https://docs.unity3d.com/Manual/urp/Post-Processing-Motion-Blur.html">camera-only mode</a>. In Unreal, users <a href="https://forums.unrealengine.com/t/is-it-possible-to-disable-camera-motion-blur-but-leave-object-motion-blur-intact/530067">ask how to turn off camera blur and keep object blur</a>, and the setting that does it isn’t exposed.</p>
+<p>Blur from the camera’s own motion can be turned down apart from the motion of objects. <code>camera_rotation_blur</code> scales the blur from the camera turning: at 0, turning to follow the jet leaves the ground and sky sharp. <code>camera_translation_blur</code> scales the blur from the camera moving: at 0, tracking alongside the car leaves the ground sharp while its wheels still blur. Both default to 1.</p>
 <figure><img src="media/camera.jpg" alt="Top: tracking the jet, by default and with camera rotation blur off. Bottom: tracking the car, by default and with camera translation blur off." loading="lazy"><figcaption>Top: the camera turns to follow the jet. Bottom: the camera moves alongside the car.</figcaption></figure>
 <h2 id="perf">Performance</h2>
 <p>GPU time of the whole blur per frame in milliseconds (lower is better), at 2560&times;1440 on an M5 MacBook Air. Each value is the median over 400 frames, taking the lowest of three runs. The new filter is shown at its defaults: half resolution, with velocity history. It skips pixels with no motion nearby, so it gains the most when little of the screen moves: 1.9&times; faster than the old filter on the tracers and 1.7&times; on the test scene. With the whole screen moving (tracking the jet) the two cost the same. Full resolution costs 35&ndash;55% more, which makes it slower than the old filter on the jet (see the table).</p>
@@ -1193,6 +1233,7 @@ def stage_html(force):
 <li><b>Per-pixel blur</b> (Bevy’s current filter, GPU Gems 3 era): each pixel samples along its own motion. A background pixel has none, so it never picks up an object passing over it, and blur stays inside the object’s outline.</li>
 <li><b>Reconstruction blur</b> (the new filter): each pixel also samples along the fastest motion near it, and weighs each sample by whether it actually crosses the pixel during the shutter. That rebuilds what the pixel would have seen, background included.</li>
 </ul>
+<figure><svg class="diagram" style="max-width:820px;margin:0 auto" viewBox="0 0 720 230" role="img" aria-label="A background pixel beside a moving object: the old filter samples only the pixel&rsquo;s own motion and misses the object; the new filter samples along the nearby object&rsquo;s motion and picks it up."><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs><text x="170" y="22" text-anchor="middle" class="h">Per-pixel (old)</text><rect x="40" y="70" width="150" height="50" rx="4" class="streak"/><rect x="90" y="70" width="50" height="50" rx="4" fill="currentColor" opacity=".85"/><line x1="100" y1="145" x2="150" y2="145" stroke="currentColor" stroke-width="2" marker-end="url(#ah)"/><text x="125" y="165" text-anchor="middle" class="s">object motion</text><rect x="169" y="89" width="12" height="12" fill="none" stroke="#ffa31a" stroke-width="2.5"/><text x="175" y="60" text-anchor="middle" class="s">pixel</text><text x="170" y="200" text-anchor="middle" class="s">samples along its own motion: none,</text><text x="170" y="217" text-anchor="middle" class="s">so it never picks up the object</text><text x="540" y="22" text-anchor="middle" class="h">Reconstruction (new)</text><rect x="410" y="70" width="150" height="50" rx="4" class="streak"/><rect x="460" y="70" width="50" height="50" rx="4" fill="currentColor" opacity=".85"/><line x1="470" y1="145" x2="520" y2="145" stroke="currentColor" stroke-width="2" marker-end="url(#ah)"/><text x="495" y="165" text-anchor="middle" class="s">object motion</text><rect x="539" y="89" width="12" height="12" fill="none" stroke="#ffa31a" stroke-width="2.5"/><text x="545" y="60" text-anchor="middle" class="s">pixel</text><circle cx="457" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="479" cy="95" r="4" fill="#ffa31a" stroke="#ffa31a" stroke-width="1.5"/><circle cx="501" cy="95" r="4" fill="#ffa31a" stroke="#ffa31a" stroke-width="1.5"/><circle cx="523" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="545" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="567" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="589" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="611" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="633" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><text x="540" y="200" text-anchor="middle" class="s">samples along the fastest motion nearby;</text><text x="540" y="217" text-anchor="middle" class="s">those whose motion crosses the pixel count</text></svg><figcaption>A still background pixel just ahead of a moving object. Its own motion is zero, so the old filter leaves it as it was and the blur stops at the object&rsquo;s outline. The new filter samples along the fastest motion in the pixel&rsquo;s neighbourhood and keeps the samples (filled) whose motion carries them over the pixel during the shutter.</figcaption></figure>
 <p>The new filter follows what shipping engines do, and borrows from each:</p>
 <div class="tw"><table class="lineage">
 <thead><tr><th>Part</th><th>From</th></tr></thead>
@@ -1202,7 +1243,9 @@ def stage_html(force):
 <tr><td>Jittered, mirrored sampling with blue noise; foreground and background blended separately; blur gathered at half resolution</td><td>Jimenez 2014, <i>Next Generation Post Processing in Call of Duty: Advanced Warfare</i></td></tr>
 <tr><td>Each tile’s largest motion scattered to every tile it reaches, instead of a fixed 3&times;3 dilation, so thin fast objects reach far</td><td>Unreal Engine 5</td></tr>
 <tr><td>Skipping tiles with no motion nearby</td><td>All of the above</td></tr>
+<tr><td>Velocity history: blur along a circle fitted in 3D through each point&rsquo;s last three positions</td><td>This filter</td></tr>
 </tbody></table></div>
+<figure><svg class="diagram" style="max-width:620px;margin:0 auto" viewBox="0 0 560 330" role="img" aria-label="A point on a spinning object at three frames. The motion vector joins only the last two positions with a straight line; velocity history fits a circle through all three and blurs along its arc."><path d="M50.8,185.0 A230,230 0 0 1 458.5,202.8" fill="none" stroke="currentColor" stroke-opacity=".35" stroke-dasharray="4 5"/><circle cx="250" cy="300" r="3.5" fill="currentColor" opacity=".6"/><text x="250" y="288" text-anchor="middle" class="s">fitted centre</text><line x1="250" y1="300" x2="250.0" y2="70.0" stroke="currentColor" stroke-opacity=".25"/><line x1="250.0" y1="70.0" x2="381.9" y2="111.6" stroke="currentColor" stroke-width="3" stroke-opacity=".55" stroke-dasharray="7 5"/><path d="M250.0,70.0 A230,230 0 0 1 381.9,111.6" fill="none" stroke="#ffa31a" stroke-width="4"/><circle cx="118.1" cy="111.6" r="7" fill="var(--bg)" stroke="currentColor" stroke-width="2"/><text x="106.1" y="95.6" text-anchor="end" class="h">2 frames ago</text><circle cx="250.0" cy="70.0" r="7" fill="var(--bg)" stroke="currentColor" stroke-width="2"/><text x="250.0" y="54.0" text-anchor="middle" class="h">1 frame ago</text><circle cx="381.9" cy="111.6" r="7" fill="var(--bg)" stroke="currentColor" stroke-width="2"/><text x="393.9" y="95.6" text-anchor="start" class="h">now</text><text x="346.0" y="132.8" text-anchor="middle" class="s">motion vector alone:</text><text x="346.0" y="148.8" text-anchor="middle" class="s">straight line</text><text x="411.9" y="51.6" class="s" fill="#ffa31a" style="fill:#ffa31a">with velocity history:</text><text x="411.9" y="67.6" class="s" style="fill:#ffa31a">circle through all three</text></svg><figcaption>One point on a spinning object, at its last three positions. A motion vector only links the last two, so the blur cuts straight across the turn. Velocity history keeps the motion and depth of each pixel from the two frames before, fits a circle through the point&rsquo;s three positions in 3D, and blurs along that circle as it appears on screen. Where the earlier positions are hidden, it takes the turn from the surface around the pixel instead.</figcaption></figure>
 <p>A few details are less common. None is claimed as new, but each fixes something visible:</p>
 <ul>
 <li><b>Static detail survives half resolution.</b> A pixel that isn’t moving keeps its full-resolution colour; only the blur passing over it is upsampled, taken from static neighbours on the same surface. Upsampling the whole blurred colour, the usual approach, softens everything near motion.</li>
@@ -1210,8 +1253,9 @@ def stage_html(force):
 <li><b>Sweep test with an angle tolerance.</b> A sample only counts if its line of motion passes within a pixel, or a few degrees, of the pixel being shaded. The tolerance matters on turning objects: the fastest motion nearby can come from another part of the object and point a few degrees off, and without slack the blur ahead of a cornering car stops at its nose.</li>
 <li><b>A second direction for still pixels.</b> Besides each neighbourhood’s fastest motion, a second scatter keeps the fastest one whose blur runs well off that line, and still pixels sample along it in place of the perpendicular. Where two blades of a propeller cross the same neighbourhood at different angles, the background between them picks up both blurs instead of leaving a hard-edged gap along the slower one.</li>
 <li><b>Edges move with the object in front.</b> With MSAA, each pixel takes the motion of its nearest sample rather than sample 0, so a bright object’s edge no longer drags a one-pixel line of background along with it.</li>
-<li><b>Camera rotation and translation, separately.</b> Reprojecting each pixel’s depth with the previous frame’s camera separates camera motion from object motion, and reprojecting it again with only the previous rotation splits that into turning and moving. <code>camera_rotation_blur</code> and <code>camera_translation_blur</code> scale each, so a game can keep the streaks of flying forward while turning the view stays sharp, and moving objects blur either way. Unity and Unreal scale camera blur as a whole; with both at the default of 1.0 the path compiles out, so it costs nothing unless used.</li>
+<li><b>Camera rotation and translation, separately.</b> Reprojecting each pixel’s depth with the previous frame’s camera separates camera motion from object motion, and reprojecting it again with only the previous rotation splits that into turning and moving. <code>camera_rotation_blur</code> and <code>camera_translation_blur</code> scale each, so a game can keep the streaks of flying forward while turning the view stays sharp, and moving objects blur either way. The community <a href="https://github.com/sphynx-owner/Godot-Motion-Blur-Addon">Godot Motion Blur Addon</a> splits it the same way, with Camera Rotation, Camera Movement and Object Movement multipliers; Unity HDRP can clamp rotation and translation separately, and Unreal scales camera blur as a whole. With both at the default of 1.0 the path compiles out, so it costs nothing unless used.</li>
 </ul>
+<figure><svg class="diagram" viewBox="0 0 900 210" role="img" aria-label="The passes in order: prepare, tile max, scatter, gather and smooth, with prepare writing a velocity history that the next frame reads."><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker><marker id="ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#ffa31a"/></marker></defs><rect x="10.0" y="40" width="118" height="56" rx="8" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="69.0" y="64" text-anchor="middle" class="h">Motion vectors</text><text x="69.0" y="83" text-anchor="middle" class="s">and depth</text><rect x="162.4" y="40" width="118" height="56" rx="8" fill="none" stroke="#ffa31a" stroke-width="2"/><text x="221.4" y="64" text-anchor="middle" class="h">Prepare</text><text x="221.4" y="83" text-anchor="middle" class="s">per pixel</text><rect x="314.8" y="40" width="118" height="56" rx="8" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="373.8" y="64" text-anchor="middle" class="h">Tile max</text><text x="373.8" y="83" text-anchor="middle" class="s">16&times;16 tiles</text><rect x="467.2" y="40" width="118" height="56" rx="8" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="526.2" y="64" text-anchor="middle" class="h">Scatter</text><text x="526.2" y="83" text-anchor="middle" class="s">tiles reached</text><rect x="619.6" y="40" width="118" height="56" rx="8" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="678.6" y="64" text-anchor="middle" class="h">Gather</text><text x="678.6" y="83" text-anchor="middle" class="s">reconstruction</text><rect x="772.0" y="40" width="118" height="56" rx="8" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="831.0" y="64" text-anchor="middle" class="h">Smooth</text><text x="831.0" y="83" text-anchor="middle" class="s">and upsample</text><line x1="130.0" y1="68" x2="159.4" y2="68" stroke="currentColor" stroke-width="1.5" marker-end="url(#ah)"/><line x1="282.4" y1="68" x2="311.8" y2="68" stroke="currentColor" stroke-width="1.5" marker-end="url(#ah)"/><line x1="434.8" y1="68" x2="464.2" y2="68" stroke="currentColor" stroke-width="1.5" marker-end="url(#ah)"/><line x1="587.2" y1="68" x2="616.6" y2="68" stroke="currentColor" stroke-width="1.5" marker-end="url(#ah)"/><line x1="739.6" y1="68" x2="769.0" y2="68" stroke="currentColor" stroke-width="1.5" marker-end="url(#ah)"/><rect x="142.4" y="150" width="158" height="48" rx="8" fill="none" stroke="#ffa31a" stroke-width="1.5" stroke-dasharray="5 4"/><text x="221.4" y="171" text-anchor="middle" class="h">Velocity history</text><text x="221.4" y="189" text-anchor="middle" class="s">half res, 2 frames back</text><path d="M245.0,97 L245.0,148" stroke="#ffa31a" stroke-width="1.5" fill="none" marker-end="url(#ah2)"/><text x="253.0" y="128" class="s">writes</text><path d="M197.8,149 L197.8,99" stroke="#ffa31a" stroke-width="1.5" fill="none" marker-end="url(#ah2)"/><text x="189.8" y="128" text-anchor="end" class="s">next frame reads</text><text x="450.0" y="26" text-anchor="middle" class="s">fastest motion in each tile, carried to every tile its blur reaches</text></svg><figcaption>The passes, left to right. Prepare turns each pixel&rsquo;s motion vector into its blur path, curved where velocity history shows it turning, and stores this frame&rsquo;s motion and depth for the next two frames to read.</figcaption></figure>
 <p>Passes: <b>prepare</b> (motion to blur radius, packed with depth; tile maxima), <b>scatter</b> (tile motion spread along its direction, then again for the fastest motion off that line), <b>gather</b> (the reconstruction itself) and <b>smooth</b> (evens the samples into a streak and, at half resolution, fills in the full-resolution pixels). Options: <code>camera_rotation_blur</code>, <code>camera_translation_blur</code>, <code>half_resolution</code> (on by default), <code>velocity_history</code> (on by default), <code>samples</code> and <code>max_blur</code>. It runs on WebGPU and WebGL2.</p>
 <h2 id="limits">Limits</h2>
 <ul>
