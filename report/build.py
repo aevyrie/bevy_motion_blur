@@ -85,17 +85,18 @@ CLIP_LABELS = {'wheel': wheel_label}
 # browser's restart at the end of the file, which holds a frame for a moment, comes less often.
 LOOP_REPEAT = {'motion': 3}
 
-# Shutter angle: the treadmill runner's feet at 30 and 120 fps, with the blur following each
+# Shutter angle: the runner at 30 and 120 fps, with the blur following each
 # frame's own motion (a 180 degree shutter), and with it sized for 30 fps whatever the frame rate,
 # as Unreal does by default (`r.MotionBlur.TargetFPS` = 30), which at 120 fps is a 720 degree
-# shutter. Scene time runs at 60 eval frames a second times MB_TIMESCALE, so a clip at F fps uses
-# a time scale of 60 / F, and its frame f is at f / F seconds. The clip covers SHUTTER_SPAN
-# seconds from SHUTTER_T0, each 120 fps frame shown for SHUTTER_HOLD seconds.
-SHUTTER_SCENE = 'test'
-SHUTTER_T0 = 3.5
+# shutter. A clip at F fps uses a time scale of 60 / F. The eval anchors each run of frames at its
+# middle frame, which shows the same instant at any time scale: every run is centered on eval frame
+# SHUTTER_MID, when the runner passes the camera, and covers SHUTTER_SPAN seconds around it, each
+# 120 fps frame shown for SHUTTER_HOLD seconds.
+SHUTTER_SCENE = 'run'
+SHUTTER_MID = 60
 SHUTTER_SPAN = 0.2
 SHUTTER_HOLD = 1 / 8
-SHUTTER_CROP = (760, 960, 1240, 1230)
+SHUTTER_CROP = (0, 0, 2560, 1440)
 # (id, fps, shutter as a fraction of the frame)
 SHUTTER_RUNS = [('s30', 30, '0.5'), ('s120', 120, '0.5'), ('s120fixed', 120, '2.0')]
 # Rows of the grid: (label, left run, right run).
@@ -277,9 +278,10 @@ def stage_render(force):
 
 
 def shutter_frames(fps):
-    """The eval frames of a run at `fps` that cover the clip."""
-    a = round(SHUTTER_T0 * fps)
-    return a, a + round(SHUTTER_SPAN * fps) - 1
+    """The eval frames of a run at `fps` that cover the clip: an odd count centered on
+    SHUTTER_MID, so that every 30 fps frame falls on the same instant as a 120 fps one."""
+    half = round(SHUTTER_SPAN * fps / 2)
+    return SHUTTER_MID - half, SHUTTER_MID + half
 
 
 def stage_shutter(force):
@@ -304,12 +306,14 @@ def stage_shutter(force):
         log(f'shutter {cid}: {n} frames in {time.time() - t0:.0f}s')
 
     x0, y0, x1, y1 = SHUTTER_CROP
-    scale = 1.5
+    scale = 0.4
     cw, ch = int((x1 - x0) * scale), int((y1 - y0) * scale)
     head, side, gap = 56, 150, 8
     font = ImageFont.truetype(FONT, 28)
     small = ImageFont.truetype(FONT, 24)
-    steps = round(SHUTTER_SPAN * 120)
+    # Each 30 fps frame is held from two 120 fps frames before its instant to one after, so the
+    # two match at its instant.
+    steps = 2 * round(SHUTTER_SPAN * 60) + 1
     frames = {cid: shutter_frames(fps)[0] for cid, fps, _ in SHUTTER_RUNS}
     fps_of = {cid: fps for cid, fps, _ in SHUTTER_RUNS}
     key = json.dumps([[(c, file_hash(CACHE / 'frames' / 'shutter' / c / '.stamp')) for c, _, _ in SHUTTER_RUNS],
@@ -332,10 +336,10 @@ def stage_shutter(force):
             y = head + r * (ch + gap)
             d.text((16, y + ch // 2 - 34), label, font=font, fill=(233, 243, 251))
             for c, cid in enumerate(cells):
-                f = frames[cid] + i * fps_of[cid] // 120
+                f = frames[cid] + (i + 2) * fps_of[cid] // 120 if fps_of[cid] < 120 else frames[cid] + i
                 im = Image.open(CACHE / 'frames' / 'shutter' / cid / f'screenshot-f{f:03d}.png').convert('RGB')
                 sheet.paste(im.crop(SHUTTER_CROP).resize((cw, ch), Image.LANCZOS), (side + c * (cw + gap), y))
-            n = i * fps_of[cells[0]] // 120 + 1
+            n = ((i + 2) * fps_of[cells[0]] // 120 if fps_of[cells[0]] < 120 else i) + 1
             d.text((16, y + ch // 2 + 4), f'frame {n}', font=small, fill=(159, 182, 204))
         sheet.save(tmp / f'{i:04d}.png')
         if i == 0:
@@ -969,7 +973,7 @@ def stage_html(force):
 <p>Clips are 30 fps with a 360&deg; shutter, open for the whole of each frame, and play at real speed, rendered at 2560&times;1440 with MSAA and no TAA. The new filter runs at its defaults: 8 samples, half resolution and velocity history (see <a href="#spin">Spinning objects</a>). Keys act on the player: <b>s</b> for split, <b>o</b>/<b>n</b> or <b>f</b> to flip, space to pause, &larr; &rarr; to step a frame, [ ] for speed.</p>
 <h2 id="shutter">Shutter angle and frame rate</h2>
 <p>A camera’s shutter is open for part of each frame: a 180&deg; shutter for half of it. Film is shot at 24 fps with a 180&deg; shutter, which is where the familiar look of motion blur in movies comes from. Blur is how far things move while the shutter is open, so at the same shutter angle, doubling the frame rate halves the blur in each frame. Motion reads the same overall, with each frame sharper and twice as many of them. <code>shutter_angle</code> works the same way: it is the fraction of the frame the shutter is open, and the blur follows each frame’s own motion.</p>
-<p>Unreal Engine instead sizes blur for 30 fps by default (<code>r.MotionBlur.TargetFPS</code>), whatever the frame rate: at 120 fps every frame is blurred as if the shutter stayed open for twice the frame’s own length (a 720&deg; shutter). Below, the feet of the runner in the test scene over {SHUTTER_SPAN * 1000:.0f} ms, slowed down {round(round(SHUTTER_SPAN * 120) * SHUTTER_HOLD / SHUTTER_SPAN)}&times;. At 30 fps the two are the same. At 120 fps, Bevy’s blur covers a quarter as much motion, as each frame does, while the fixed blur keeps the 30 fps smear on four times as many frames.</p>
+<p>Unreal Engine instead sizes blur for 30 fps by default (<code>r.MotionBlur.TargetFPS</code>), whatever the frame rate: at 120 fps every frame is blurred as if the shutter stayed open for twice the frame’s own length (a 720&deg; shutter). Below, the runner over {SHUTTER_SPAN * 1000:.0f} ms, slowed down {round(round(SHUTTER_SPAN * 120) * SHUTTER_HOLD / SHUTTER_SPAN)}&times;. At 30 fps the two are the same. At 120 fps, Bevy’s blur covers a quarter as much motion, as each frame does, while the fixed blur keeps the 30 fps smear on four times as many frames.</p>
 <figure class="grid2"><video src="media/shutter.mp4" poster="media/shutter.jpg" controls loop muted playsinline preload="metadata"></video><figcaption>Left: Bevy with a 180&deg; shutter. Right: blur fixed at 30 fps. Top: 30 fps, each frame held while four 120 fps frames pass below.</figcaption></figure>
 <h2 id="accuracy">Error from ground truth</h2>
 <p>Ground truth is each frame rendered without blur at many instants across the shutter and averaged in HDR: what a camera would record. Scores are RMSE from it on a 0&ndash;255 display scale, over the pixels where either image differs from the unblurred frame, with the blur cap and bloom off. Lower is better. The new filter is shown at its defaults, half resolution with velocity history (see <a href="#spin">Spinning objects</a>); at full resolution its error is within 2 of the default in every scene (see the table). The test scene’s propeller and wheel turn 60&deg; and 120&deg; a frame, which is where velocity history lowers the error; elsewhere it changes it by 0.3 or less.</p>
