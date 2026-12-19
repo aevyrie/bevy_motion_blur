@@ -1016,9 +1016,9 @@ JS = r'''
 METHODS = [('No blur', '#7f8e9e'), ('Old', '#338ced'), ('New, half res (default)', '#0aac23'), ('New, full res', '#0aac23')]
 # What the charts compare: the old filter and the new one at its defaults.
 CHART_METHODS = [('Old', '#338ced'), ('New', '#0aac23')]
-ACCURACY_METHODS = CHART_METHODS + [('New, no velocity history', '#c84fd8')]
+ACCURACY_METHODS = CHART_METHODS + [('New, no velocity history', '#0aac23')]
 # Methods drawn hatched.
-HOLLOW = {'New, full res'}
+HOLLOW = {'New, full res', 'New, no velocity history'}
 
 
 SCENE_COLORS = ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b']
@@ -1153,7 +1153,7 @@ def stage_html(force):
 {scenes}
 </div>
 <section>
-<p>Clips are 30 fps with a 360&deg; shutter, open for the whole of each frame, and play at real speed, rendered at 2560&times;1440 with MSAA and no TAA. The new filter runs at its defaults: 8 samples, half resolution and velocity history (see <a href="#spin">Spinning objects</a>). Keys act on the player: <b>s</b> for split, <b>o</b>/<b>n</b> or <b>f</b> to flip, space to pause, &larr; &rarr; to step a frame, [ ] for speed.</p>
+<p>Clips are 30 fps with a 360&deg; shutter, open for the whole of each frame, and play at real speed, rendered at 2560&times;1440 with MSAA and no TAA. The new filter runs at its defaults: 8 samples, half resolution and velocity history. <b>Velocity history</b> keeps each pixel&rsquo;s motion from the two frames before, so anything that turns, like a wheel, blurs along a curve instead of a straight line (see <a href="#spin">Spinning objects</a>). Charts also show the new filter with it off, hatched. Keys act on the player: <b>s</b> for split, <b>o</b>/<b>n</b> or <b>f</b> to flip, space to pause, &larr; &rarr; to step a frame, [ ] for speed.</p>
 <h2 id="shutter">Shutter angle and frame rate</h2>
 <p>A camera’s shutter is open for part of each frame: a 180&deg; shutter for half of it. Film is shot at 24 fps with a 180&deg; shutter, which is where the familiar look of motion blur in movies comes from. Blur is how far things move while the shutter is open, so at the same shutter angle, doubling the frame rate halves the blur in each frame. Motion reads the same overall, with each frame sharper and twice as many of them. <code>shutter_angle</code> works the same way: it is the fraction of the frame the shutter is open, and the blur follows each frame’s own motion.</p>
 <p>Unreal Engine instead sizes blur for 30 fps by default (<code>r.MotionBlur.TargetFPS</code>), whatever the frame rate: at 120 fps every frame is blurred as if the shutter stayed open for twice the frame’s own length (a 720&deg; shutter). Below, the runner over {SHUTTER_SPAN * 1000:.0f} ms, slowed down {round(round(SHUTTER_SPAN * 120) * SHUTTER_HOLD / SHUTTER_SPAN)}&times;. At 30 fps the two are the same. At 120 fps, Bevy’s blur covers a quarter as much motion, as each frame does, while the fixed blur keeps the 30 fps smear on four times as many frames.</p>
