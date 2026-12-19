@@ -161,7 +161,7 @@ _inputs = None
 # to any scene. Bump a scene's entry when its code in the eval changes, and EVAL_EPOCH when code
 # every scene shares does (capture, clock, lighting, the camera).
 EVAL_EPOCH = 1
-SCENE_EPOCH = {'motion': 4, 'wheel': 2, 'test': 4, 'disc': 2}
+SCENE_EPOCH = {'motion': 4, 'wheel': 3, 'test': 4, 'disc': 2, 'run': 2, 'car_turn': 2}
 
 
 def render_key(env):
@@ -1257,6 +1257,8 @@ def stage_html(force):
 <tr><td>Jittered, mirrored sampling with blue noise; foreground and background blended separately; blur gathered at half resolution</td><td>Jimenez 2014, <i>Next Generation Post Processing in Call of Duty: Advanced Warfare</i></td></tr>
 <tr><td>Each tile’s largest motion scattered to every tile it reaches, instead of a fixed 3&times;3 dilation, so thin fast objects reach far</td><td>Unreal Engine 5</td></tr>
 <tr><td>Skipping tiles with no motion nearby</td><td>All of the above</td></tr>
+<tr><td>Second-order velocity history: a circle fitted in 3D through each point&rsquo;s last three positions, so the blur follows curved paths instead of straight lines (<a href="#spin">below</a>)</td><td>New in this filter</td></tr>
+<tr><td>Separate scales for blur from the camera turning and from it moving (<a href="#camera">below</a>)</td><td>New in this filter, after the Godot Motion Blur addon&rsquo;s split</td></tr>
 </tbody></table></div>
 <p>A few details I added matter for what you see. The fastest motion near a pixel can come from another part of the same object, pointing a few degrees off, so a sample counts if its line of motion passes within a pixel <i>or a few degrees</i> of the one being shaded; without that slack, the blur ahead of a cornering car stops at its nose. Samples spread over the neighbourhood&rsquo;s fastest blur would make slower parts fade early, so each sample in front is weighted by the ratio of its own speed to the fastest; a propeller then blurs fully along its whole length, not only at the tips. Where two blades cross a neighbourhood at different angles, a second scatter keeps the fastest motion whose blur runs well off the main line, and still pixels sample along both. With MSAA, each pixel takes the motion of its nearest sample, so a bright edge doesn&rsquo;t drag a line of background along with it.</p>
 <h3 id="accuracy">Error from ground truth</h3>
