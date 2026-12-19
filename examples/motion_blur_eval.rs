@@ -6,7 +6,7 @@
 //! All animation is a pure function of elapsed time, so runs with a fixed frame time are
 //! deterministic and comparable frame for frame.
 //!
-//! Scenes: `destruction`, `projectiles`, `pan` (Sponza); `jet`, `jet_track`, `forest_chase`,
+//! Scenes: `projectiles`, `pan` (Sponza); `destruction` (against the sky); `jet`, `jet_track`, `forest_chase`,
 //! `forest_fly` (outdoor, HDRI sky); `night_street`.
 
 use bevy::{
