@@ -1201,15 +1201,15 @@ def stage_html(force):
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Past the outline, around the curve: new motion blur for Bevy</title>
+<title>Next-generation motion blur for Bevy</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@300;400;600;700&display=swap" rel="stylesheet">
 <style>{CSS}</style>
 </head>
 <body>
 <header>
-<h1>Past the outline, around the curve: new motion blur for Bevy</h1>
-<p class="lede">Bevy’s current motion blur can only smear a moving object inside its own outline. The new filter, a Guertin 2014 reconstruction filter with Unreal 5–style velocity scatter, blurs it out over whatever is behind it. Pick a scene below: the player shows the old filter left of the divider and the new one right of it, on the same frames. Drag the divider, or pick <b>Old</b> or <b>New</b> under it to see either whole and click it to flip.</p>
+<h1>Next-generation motion blur for Bevy</h1>
+<p class="lede">The reconstruction filter that Unreal Engine 5 and Call of Duty ship, brought to Bevy, plus curved blur for spinning objects, which <a href="https://docs.unrealengine.com/4.27/en-US/RenderingAndGraphics/Materials/HowTo/RadialMotionBlur">Unreal&rsquo;s own documentation</a> lists as a weakness of its blur. Bevy’s current motion blur can only smear a moving object inside its own outline. The new filter, a Guertin 2014 reconstruction filter with Unreal 5–style velocity scatter, blurs it out over whatever is behind it. Pick a scene below: the player shows the old filter left of the divider and the new one right of it, on the same frames. Drag the divider, or pick <b>Old</b> or <b>New</b> under it to see either whole and click it to flip.</p>
 <nav><a href="#outline">Reconstruction</a><a href="#accuracy">Error</a><a href="#spin">Spinning wheels</a><a href="#camera">Camera motion</a><a href="#shutter">Shutter angle</a><a href="#perf">Performance</a><a href="#limits">Limits</a></nav>
 </header>
 <div class="show">
