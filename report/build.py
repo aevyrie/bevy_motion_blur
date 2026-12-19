@@ -1166,7 +1166,7 @@ def stage_html(force):
 <tbody>{''.join(rows)}</tbody></table></div></details>
 {sheets}
 <h2 id="gtclip">In motion, against ground truth</h2>
-<p>The motion graphics clip again, with its ground truth beside it: each frame rendered without blur at {GTCLIP_SUBFRAMES} instants across the 360&deg; shutter and averaged in HDR, with bloom off in both. A 360&deg; shutter leaves no gap in time between frames, yet a fast propeller still reads as separate fans at 30 fps: each blade turns only part of the way to the next between frames, so most of the circle stays dark in every frame. The ground truth shows the same.</p>
+<p>The motion graphics clip again, with its ground truth beside it: each frame rendered without blur at {GTCLIP_SUBFRAMES} instants across the 360&deg; shutter and averaged in HDR, with bloom off in both.</p>
 <figure class="grid2"><video src="media/gtclip.mp4" poster="media/gtclip.jpg" controls loop muted playsinline preload="metadata"></video><figcaption>Left: new filter. Right: ground truth.</figcaption></figure>
 {profile_chart('How much of the time a blade covers each point across one blade&rsquo;s blur, at the propeller&rsquo;s fastest frame, at two distances from the hub. A blade covers a point for part of the frame, so the blur ramps up over a blade&rsquo;s width and is flat where the blade passed over the point throughout. Angles are from the middle of the blur.')}
 <h2 id="spin">Spinning objects</h2>
