@@ -1300,14 +1300,14 @@ def stage_html(force):
 <p>Passes: <b>prepare</b> (motion to blur radius, packed with depth; tile maxima), <b>scatter</b> (tile motion spread along its direction, then again for the fastest motion off that line), <b>gather</b> (the reconstruction itself) and <b>smooth</b> (evens the samples into a streak and, at half resolution, fills in the full-resolution pixels). Options: <code>camera_rotation_blur</code>, <code>camera_translation_blur</code>, <code>half_resolution</code> (on by default), <code>velocity_history</code> (on by default), <code>samples</code> and <code>max_blur</code>. It runs on WebGPU and WebGL2.</p>
 <h2 id="limits">Limits</h2>
 <ul>
-<li>Motion vectors cover one frame. Without velocity history the blur follows a straight line; with it, a curve that turns at a constant rate. Neither follows motion that speeds up or slows down within a frame, like a foot at the end of its swing, which blurs to the wrong length.</li>
-<li>A moving pixel is blurred along its own motion and its neighbourhood’s fastest motion; a still one, along the fastest motion and the fastest that runs well off its line. Where more directions than that cross, as between the blades of a fast propeller, the blur can still shear into bars rather than the clean fans the truth shows.</li>
-<li>Velocity history follows a point over its last three frames, and where those are missing, the turn of the surface around it. Something too fast for its motion vectors to follow, turning more than half a turn a frame, blurs along the turn they show, not the one it made.</li>
-<li>Anything hidden at the rendered instant, such as a tracer behind a pillar, has no pixels to blur.</li>
-<li>At 8 samples some grain remains where a fast object’s blur fades out; TAA only partly removes it there.</li>
+<li><b>Speeding up or slowing down.</b> The blur assumes each point moves at a steady speed during the frame. A foot that stops at the end of a step, for example, gets a blur that is too long or too short.</li>
+<li><b>Many directions in one spot.</b> Each pixel blurs along at most two directions of motion. Where more cross, such as between the blades of a fast propeller, the blur can break into straight bars instead of smooth fans.</li>
+<li><b>Very fast spins.</b> Anything turning more than half a turn per frame can&rsquo;t be tracked from frame to frame, so its blur curves the wrong way.</li>
+<li><b>Hidden objects.</b> Only what&rsquo;s visible in the frame can be blurred. A tracer that is behind a pillar at that instant leaves no streak.</li>
+<li><b>Grain.</b> With the default 8 samples, some noise shows where a fast object&rsquo;s blur fades out. TAA removes only part of it.</li>
 </ul>
 </section>
-<footer>Assets: Poly Haven textures and HDRIs (CC0); “Mig-23 MLD” by citizensnip “Volkswagen I.D.R” by CassioFernandes and “FREE 1975 Porsche 911 (930) Turbo” by Lionsharp Studios (CC-BY 4.0, via Sketchfab); Soldier (Mixamo, via the three.js examples).</footer>
+<footer>Assets used in the renders, unmodified apart from scale: <a href="https://sketchfab.com/3d-models/free-1975-porsche-911-930-turbo-8568d9d14a994b9cae59499f0dbed21e">&ldquo;FREE 1975 Porsche 911 (930) Turbo&rdquo;</a> by Lionsharp Studios, <a href="https://sketchfab.com/3d-models/mig-23-mld-7a13c91f07e042a685b4d265644fdc06">&ldquo;Mig-23 MLD&rdquo;</a> by citizensnip and <a href="https://sketchfab.com/3d-models/volkswagen-idr-with-interior-109ed75bc4df4400a308cbff7cc70f6d">&ldquo;Volkswagen I.D.R &ndash; with interior&rdquo;</a> by CassioFernandes, all <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>; Sponza by Frank Meinl, Crytek (<a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>); the Soldier character from <a href="https://www.mixamo.com">Mixamo</a>, as included in the <a href="https://github.com/mrdoob/three.js/tree/dev/examples/models/gltf">three.js examples</a>; HDRIs, textures and models from <a href="https://polyhaven.com">Poly Haven</a> (CC0).</footer>
 <script>{JS}
 // Chart tooltips.
 for(const fig of document.querySelectorAll('figure.chart')){{
