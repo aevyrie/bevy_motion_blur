@@ -489,6 +489,40 @@ def make_spin_sheet(deg, path):
     sheet.save(path, quality=88)
 
 
+# Blur from the camera's own motion, scaled down: (label, scene, frame, env) for each panel, two by
+# two. The jet track turns the camera; the wheel scene moves it alongside the car.
+CAMERA_PANELS = [('Default', 'jet_track', 60, {}),
+                 ('camera_rotation_blur: 0', 'jet_track', 60, {'MB_CAMROT': '0'}),
+                 ('Default', 'wheel', 200, {}),
+                 ('camera_translation_blur: 0', 'wheel', 200, {'MB_CAMMOVE': '0'})]
+
+
+def stage_camera(force):
+    media = OUT / 'media'
+    media.mkdir(parents=True, exist_ok=True)
+    panels = []
+    for i, (label, scene, frame, extra) in enumerate(CAMERA_PANELS):
+        d = CACHE / 'camera' / str(i)
+        env = {**CLIP_ENV, **CLIP_NEW, **extra, 'MB_SCENE': scene, 'MB_SHOTS': str(frame)}
+        key = render_key(env)
+        if force or not stamp_ok(d, key):
+            shutil.rmtree(d, ignore_errors=True)
+            run_eval(d, env, last_file=f'screenshot-f{frame:03d}.png')
+            write_stamp(d, key)
+        panels.append((label, Image.open(d / f'screenshot-f{frame:03d}.png').convert('RGB')))
+    font = ImageFont.truetype(FONT, 26)
+    w, h, g = 1024, 576, 8
+    sheet = Image.new('RGB', (w * 2 + g, h * 2 + g), (10, 37, 64))
+    for i, (label, im) in enumerate(panels):
+        t = im.resize((w, h), Image.LANCZOS)
+        d = ImageDraw.Draw(t)
+        d.rectangle((0, 0, w, 40), fill=(10, 37, 64))
+        d.text((12, 6), label, font=font, fill=(255, 255, 255))
+        sheet.paste(t, ((i % 2) * (w + g), (i // 2) * (h + g)))
+    sheet.save(media / 'camera.jpg', quality=88)
+    log('camera: sheet written')
+
+
 def stage_timing(force):
     """Each configuration is timed TIMING_ROUNDS times, interleaved so that a slow spell on the GPU
     falls on different configurations, and keeps its lowest median: a disturbance only adds time."""
@@ -991,6 +1025,9 @@ def stage_html(force):
 <tbody>{spin_rows}</tbody></table></div>
 <p>The <a href="#player" data-scene="wheel">spinning wheels</a> clip at the top shows the same on a car: its wheels spin up from still to 99&deg; a frame over 4 s, with the speed in the corner of each frame, so you can find where each filter gives out.</p>
 <p>It costs 0.3&ndash;0.7 ms a frame at 2560&times;1440 on the M5 MacBook Air, about a third of the blur’s cost, most of it in reading back the previous motion, and 15 MB of memory. Turned off, none of it is compiled in. In the scenes above where little turns by more than a few degrees a frame, it changes the error by under 3%.</p>
+<h2 id="camera">Camera motion</h2>
+<p>Blur from the camera’s own motion can be turned down apart from the motion of objects. <code>camera_rotation_blur</code> scales the blur from the camera turning: at 0, turning to follow the jet leaves the ground and sky sharp. <code>camera_translation_blur</code> scales the blur from the camera moving: at 0, tracking alongside the car leaves the ground sharp while its wheels still blur. Turning the view is the motion players most often find uncomfortable to see blurred. Both default to 1.</p>
+<figure><img src="media/camera.jpg" alt="Top: tracking the jet, by default and with camera rotation blur off. Bottom: tracking the car, by default and with camera translation blur off." loading="lazy"><figcaption>Top: the camera turns to follow the jet. Bottom: the camera moves alongside the car.</figcaption></figure>
 <h2 id="perf">Performance</h2>
 <p>GPU time of the whole blur per frame in milliseconds (lower is better), at 2560&times;1440 on an M5 MacBook Air. Each value is the median over 400 frames, taking the lowest of three runs. The new filter is shown at its defaults: half resolution, with velocity history. It skips pixels with no motion nearby, so it gains the most when little of the screen moves: 1.9&times; faster than the old filter on the tracers and 1.7&times; on the test scene. With the whole screen moving (tracking the jet) the two cost the same. Full resolution costs 35&ndash;55% more, which makes it slower than the old filter on the jet (see the table).</p>
 {perf_chart}
@@ -1051,7 +1088,7 @@ for(const fig of document.querySelectorAll('figure.chart')){{
     log(f'wrote {OUT / "index.html"}')
 
 
-STAGES = {'render': stage_render, 'shutter': stage_shutter, 'gt': stage_gt, 'score': stage_score, 'spin': stage_spin, 'timing': stage_timing,
+STAGES = {'render': stage_render, 'shutter': stage_shutter, 'camera': stage_camera, 'gt': stage_gt, 'score': stage_score, 'spin': stage_spin, 'timing': stage_timing,
           'encode': stage_encode, 'html': stage_html}
 
 if __name__ == '__main__':
