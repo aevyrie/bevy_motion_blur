@@ -376,6 +376,153 @@ def stage_gt(force):
         log(f'ground truth {scene}: {len(frames)} frames x {n} in {time.time() - t0:.0f}s')
 
 
+# The motion clip again, against its ground truth: every frame rendered without blur at GTCLIP_SUBFRAMES
+# instants across the shutter, averaged in HDR. Both are kept at half resolution to bound the cache.
+GTCLIP_SCENE = 'motion'
+GTCLIP_SUBFRAMES = 32
+# Where the `motion` scene puts the propeller: its orthographic view is 16 units wide, and the
+# hub sits 0.6 units above the middle. The blades reach 1.9 units out.
+MOTION_VIEW_WIDTH = 16.0
+PROPELLER_HUB = (0.0, 0.6)
+PROFILE_RADII = (1.0, 1.5)
+
+
+def gtclip_env(a, b):
+    return {**GT_ENV, 'MB_TIMESCALE': CLIP_ENV['MB_TIMESCALE'], 'MB_SCENE': GTCLIP_SCENE, 'MB_SHOTS': f'{a}-{b}'}
+
+
+def half_res(x):
+    h, w = x.shape[0] // 2, x.shape[1] // 2
+    return x[:2 * h, :2 * w, :3].reshape(h, 2, w, 2, 3).mean((1, 3))
+
+
+def stage_gtclip(force):
+    a, b = clip_frames(1, 240)
+    d = CACHE / 'gtclip'
+    d.mkdir(parents=True, exist_ok=True)
+    base = gtclip_env(a, b)
+    n = b - a + 1
+    work = d / 'work'
+    gt_key = json.dumps([base, GTCLIP_SUBFRAMES, float(CLIP_ENV['MB_SHUTTER'])], sort_keys=True) + f' e{EVAL_EPOCH} s{SCENE_EPOCH.get(GTCLIP_SCENE, 1)}'
+    gt_stamp = d / 'gt.stamp'
+    if force or not (gt_stamp.exists() and gt_stamp.read_text() == gt_key):
+        t0 = time.time()
+        acc = None
+        for k in range(GTCLIP_SUBFRAMES):
+            offset = ((k + 0.5) / GTCLIP_SUBFRAMES - 0.5) * float(CLIP_ENV['MB_SHUTTER'])
+            shutil.rmtree(work, ignore_errors=True)
+            run_eval(work, {**base, 'MB_OFF': '1', 'MB_TIME_OFFSET': str(offset)}, last_file=f'screenshot-f{b:03d}.hdr16')
+            for i, f in enumerate(range(a, b + 1)):
+                frame = half_res(load_hdr16(work / f'screenshot-f{f:03d}.hdr16')) / GTCLIP_SUBFRAMES
+                if acc is None:
+                    acc = np.lib.format.open_memmap(d / 'gt.npy', 'w+', np.float32, (n,) + frame.shape)
+                acc[i] += frame
+        acc.flush()
+        shutil.rmtree(work, ignore_errors=True)
+        gt_stamp.write_text(gt_key)
+        log(f'gtclip ground truth: {n} frames x {GTCLIP_SUBFRAMES} in {time.time() - t0:.0f}s')
+    # The new filter through the same HDR capture, with bloom off like the ground truth.
+    env = {**base, **CLIP_NEW, 'MB_SHUTTER': CLIP_ENV['MB_SHUTTER']}
+    key = render_key(env)
+    stamp = d / 'new.stamp'
+    if force or not (stamp.exists() and stamp.read_text() == key):
+        shutil.rmtree(work, ignore_errors=True)
+        run_eval(work, env, last_file=f'screenshot-f{b:03d}.hdr16')
+        new = None
+        for i, f in enumerate(range(a, b + 1)):
+            frame = half_res(load_hdr16(work / f'screenshot-f{f:03d}.hdr16'))
+            if new is None:
+                new = np.lib.format.open_memmap(d / 'new.npy', 'w+', np.float32, (n,) + frame.shape)
+            new[i] = frame
+        new.flush()
+        shutil.rmtree(work, ignore_errors=True)
+        stamp.write_text(key)
+        log('gtclip new filter rendered')
+
+    gt = np.load(d / 'gt.npy', mmap_mode='r')
+    new = np.load(d / 'new.npy', mmap_mode='r')
+    media = OUT / 'media'
+    media.mkdir(parents=True, exist_ok=True)
+    out = media / 'gtclip.mp4'
+    key = file_hash(d / 'gt.stamp') + file_hash(d / 'new.stamp') + f'x{LOOP_REPEAT.get(GTCLIP_SCENE, 1)}'
+    estamp = CACHE / 'encode' / 'gtclip.stamp'
+    if force or not (out.exists() and estamp.exists() and estamp.read_text() == key):
+        tmp = CACHE / 'encode' / 'gtclip'
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True)
+        h, w = gt.shape[1:3]
+        gap = 8
+        for i in range(n):
+            sheet = Image.new('RGB', (2 * w + gap, h), (8, 26, 46))
+            sheet.paste(Image.fromarray(display(np.asarray(new[i]))), (0, 0))
+            sheet.paste(Image.fromarray(display(np.asarray(gt[i]))), (w + gap, 0))
+            for k in range(LOOP_REPEAT.get(GTCLIP_SCENE, 1)):
+                sheet.save(tmp / f'{k * n + i:04d}.png')
+            if i == 0:
+                sheet.save(media / 'gtclip.jpg', quality=85)
+        subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-framerate', str(CLIP_FPS), '-i', str(tmp / '%04d.png'),
+                        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '20', '-preset', 'slow',
+                        '-movflags', '+faststart', '-an', str(out)], check=True)
+        shutil.rmtree(tmp)
+        estamp.write_text(key)
+        log(f'encode gtclip: {out.stat().st_size // 1024} KiB')
+
+
+def propeller_profiles():
+    """Coverage across one blade's blur at the propeller's fastest frame, ground truth and new:
+    the amber blades' red minus blue, in linear light, around circles about the hub, with the
+    three blades folded onto one."""
+    d = CACHE / 'gtclip'
+    gt = np.load(d / 'gt.npy', mmap_mode='r')
+    new = np.load(d / 'new.npy', mmap_mode='r')
+    h, w = gt.shape[1:3]
+    scale = w / MOTION_VIEW_WIDTH
+    cx, cy = w / 2 + PROPELLER_HUB[0] * scale, h / 2 - PROPELLER_HUB[1] * scale
+    step = 0.5
+    th = np.radians(np.arange(0, 360, step))
+    def profile(im, r):
+        x = (cx + r * scale * np.sin(th)).astype(int)
+        y = (cy - r * scale * np.cos(th)).astype(int)
+        v = np.asarray(im[y, x])
+        return (v[:, 0] - v[:, 2]).reshape(3, -1).mean(0)
+    # The fastest frame is the one whose blur covers the most of the circle.
+    width = [(profile(gt[i], PROFILE_RADII[-1]) > 0.02).sum() for i in range(gt.shape[0])]
+    i = int(np.argmax(width))
+    out = []
+    for r in PROFILE_RADII:
+        g, nw = profile(gt[i], r), profile(new[i], r)
+        # Center on the blur.
+        c = np.angle((np.clip(g, 0, None) * np.exp(1j * 2 * np.pi * np.arange(len(g)) / len(g))).sum())
+        shift = len(g) // 2 - int(round(c / (2 * np.pi) * len(g))) % len(g)
+        out.append((r, np.roll(g, shift), np.roll(nw, shift)))
+    return out, step
+
+
+def profile_chart(caption):
+    profiles, step = propeller_profiles()
+    W, H, L, B, T = 440, 220, 44, 34, 14
+    series = (('Ground truth', 'gt', '#e9f3fb'), ('New', 'new', '#f0a050'))
+    ymax = max(max(g.max(), n.max()) for _, g, n in profiles) * 1.1
+    charts = []
+    for r, g, nw in profiles:
+        m = len(g)
+        span = m * step
+        def path(v):
+            pts = [(L + (W - L - 8) * k / (m - 1), T + (H - T - B) * (1 - max(v[k], 0) / ymax)) for k in range(m)]
+            return 'M' + ' L'.join(f'{x:.1f},{y:.1f}' for x, y in pts)
+        ticks = ''.join(f'<line x1="{L + (W - L - 8) * (t + span / 2) / span:.1f}" x2="{L + (W - L - 8) * (t + span / 2) / span:.1f}" y1="{T}" y2="{H - B}" class="grid"/><text x="{L + (W - L - 8) * (t + span / 2) / span:.1f}" y="{H - B + 18}" text-anchor="middle">{t:+.0f}&deg;</text>'
+                        for t in range(-int(span // 2) + 20, int(span // 2), 20))
+        lines = ''.join(f'<path d="{path(v)}" fill="none" stroke="{col}" stroke-width="2"/>' for (_, _, col), v in zip(series, (g, nw)))
+        charts.append(f'<svg viewBox="0 0 {W} {H}" class="profile" role="img" aria-label="Blade coverage across the blur, {r:g} units from the hub">'
+                      f'<text x="{L}" y="{T - 2}" class="t">{r:g} unit{"" if r == 1 else "s"} from the hub</text>{ticks}'
+                      f'<line x1="{L}" x2="{W - 8}" y1="{H - B}" y2="{H - B}" class="axis"/>{lines}</svg>')
+    legend = ''.join(f'<span><i style="background:{col}"></i>{name}</span>' for name, _, col in series)
+    rows = ''.join(f'<tr><td>{r:g}</td><td>{g.max():.2f}</td><td>{n.max():.2f}</td><td>{(g > 0.02).sum() * step:.0f}&deg;</td><td>{(n > 0.02).sum() * step:.0f}&deg;</td></tr>' for r, g, n in profiles)
+    table = ('<details class="tv"><summary>Table</summary><div class="tw"><table><thead><tr><th>Radius (units)</th><th>Peak, ground truth</th><th>Peak, new</th>'
+             f'<th>Width, ground truth</th><th>Width, new</th></tr></thead><tbody>{rows}</tbody></table></div></details>')
+    return f'<figure class="chart"><div class="legend">{legend}</div><div class="profiles">{"".join(charts)}</div><figcaption>{caption}</figcaption></figure>{table}'
+
+
 def stage_score(force):
     """Scores each configuration against ground truth, keeping the HDR output of sheet frames."""
     keep = {(s, f) for s, f, *_ in SHEETS}
@@ -683,6 +830,8 @@ a{color:var(--sky)}
 .chart{margin:18px 0 8px;position:relative}.charthead{margin:28px 0 -6px;font-size:17px;font-weight:600}.chart figcaption{color:var(--mute);font-size:14px;margin-top:4px}
 .legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;color:var(--ink);margin-bottom:6px}
 .legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.profiles{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:700px){.profiles{grid-template-columns:1fr}}
+svg.profile{width:100%;height:auto;font-size:12px}svg.profile text{fill:var(--mute)}svg.profile .t{fill:var(--ink);font-size:13px}svg.profile .grid{stroke:var(--line)}svg.profile .axis{stroke:#3a5c7e;stroke-width:2}
 svg.bars{width:100%;height:auto;display:block}
 svg.bars .grid{stroke:var(--line);stroke-width:1}svg.bars .tick{fill:var(--mute);font-size:13px;text-anchor:middle}
 svg.bars .glabel{fill:var(--ink);font-size:14px;text-anchor:end}
@@ -998,7 +1147,7 @@ def stage_html(force):
 <header>
 <h1>Bevy motion blur, old vs new</h1>
 <p class="lede">Bevy’s current motion blur can only smear a moving object inside its own outline. The new filter, a Guertin 2014 reconstruction filter with Unreal 5–style velocity scatter, blurs it out over whatever is behind it. Pick a scene below: the player shows the old filter left of the divider and the new one right of it, on the same frames. Drag the divider, or pick <b>Old</b> or <b>New</b> under it to see either whole and click it to flip.</p>
-<nav><a href="#shutter">Shutter angle</a><a href="#accuracy">Error</a><a href="#spin">Spinning objects</a><a href="#perf">Performance</a><a href="#how">How it works</a><a href="#limits">Limits</a></nav>
+<nav><a href="#shutter">Shutter angle</a><a href="#accuracy">Error</a><a href="#gtclip">In motion</a><a href="#spin">Spinning objects</a><a href="#perf">Performance</a><a href="#how">How it works</a><a href="#limits">Limits</a></nav>
 </header>
 <div class="show">
 {scenes}
@@ -1016,6 +1165,10 @@ def stage_html(force):
 <thead><tr><th>Scene, frame</th><th>No blur</th><th>Old</th><th>New, half res (default)</th><th>New, full res</th><th>New, no velocity history</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table></div></details>
 {sheets}
+<h2 id="gtclip">In motion, against ground truth</h2>
+<p>The motion graphics clip again, with its ground truth beside it: each frame rendered without blur at {GTCLIP_SUBFRAMES} instants across the 360&deg; shutter and averaged in HDR, with bloom off in both. A 360&deg; shutter leaves no gap in time between frames, yet a fast propeller still reads as separate fans at 30 fps: each blade turns only part of the way to the next between frames, so most of the circle stays dark in every frame. The ground truth shows the same.</p>
+<figure class="grid2"><video src="media/gtclip.mp4" poster="media/gtclip.jpg" controls loop muted playsinline preload="metadata"></video><figcaption>Left: new filter. Right: ground truth.</figcaption></figure>
+{profile_chart('How much of the time a blade covers each point across one blade&rsquo;s blur, at the propeller&rsquo;s fastest frame, at two distances from the hub. A blade covers a point for part of the frame, so the blur ramps up over a blade&rsquo;s width and is flat where the blade passed over the point throughout. Angles are from the middle of the blur.')}
 <h2 id="spin">Spinning objects</h2>
 <p>Motion vectors give where each pixel was a frame ago, not the path it took there, so the blur runs along the straight line between the two. On something turning quickly that line cuts across each arc: the rim of a spinning wheel smears outward into a polygon instead of staying round. With <code>velocity_history</code> on, the filter keeps each pixel’s motion and depth from the two frames before, fits a circle in 3D through the point’s last three positions, and blurs along that circle as it appears on screen, so a wheel seen at a slant blurs along its ellipse. Where those positions are missing because something has just passed in front, it takes the turn of the surface around the pixel instead: how the lines to its neighbours turned within the surface’s plane. Velocity history is on by default.</p>
 <p>Below, the quadrant disc from the motion graphics clip spins at a constant {SPIN_SPEEDS[0]}&deg; a frame, with a 360&deg; shutter; ground truth averages {max(64, 2 * SPIN_SPEEDS[0])} instants across it, scored as above. In the truth the quadrants blur into a soft fan of colour, and the white ring and the ring of dots into clean bands, all inside a sharp rim: the disc turns within its own outline. The old filter can’t blur past that outline, so its rim stays sharp, but inside it the quadrants blur into swirls. Without velocity history, the new filter blurs in straight lines that leave the circle and throw streaks outward, and scores worst. With it, its default, the quadrants, ring and dots blur into the bands the truth shows, though the rim blurs outward where the truth stays sharp. The table gives all four speeds.</p>
@@ -1088,7 +1241,7 @@ for(const fig of document.querySelectorAll('figure.chart')){{
     log(f'wrote {OUT / "index.html"}')
 
 
-STAGES = {'render': stage_render, 'shutter': stage_shutter, 'camera': stage_camera, 'gt': stage_gt, 'score': stage_score, 'spin': stage_spin, 'timing': stage_timing,
+STAGES = {'render': stage_render, 'shutter': stage_shutter, 'camera': stage_camera, 'gt': stage_gt, 'gtclip': stage_gtclip, 'score': stage_score, 'spin': stage_spin, 'timing': stage_timing,
           'encode': stage_encode, 'html': stage_html}
 
 if __name__ == '__main__':
