@@ -35,16 +35,24 @@ CONFIGS = {
     'nohist': {'MB_IMPL': 'new', 'MB_HALFRES': '1'},
 }
 
-# The showcase: every clip is 30 fps with a 360 degree shutter, open the whole frame. Scene time
+# The showcase: every clip at the plugin's defaults, 60 fps with a 180 degree shutter. Scene time
 # runs at 60 eval frames per second times MB_TIMESCALE, so a time scale of 1 is real time at 60 fps.
-CLIP_FPS = 30
-CLIP_ENV = {'MB_TIMESCALE': str(60 / CLIP_FPS), 'MB_SHUTTER': '1.0', 'MB_MSAA': '1', 'MB_SPARSE': '1'}
+CLIP_FPS = 60
+CLIP_ENV = {'MB_TIMESCALE': str(60 / CLIP_FPS), 'MB_SHUTTER': '0.5', 'MB_MSAA': '1', 'MB_SPARSE': '1'}
+CLIP_SHUTTER_DEG = round(float(CLIP_ENV['MB_SHUTTER']) * 360)
+# The motion graphics clip's quadrant disc peaks at 6480 degrees a second (see the eval).
+QUAD_PEAK_DEG = round(6480 / CLIP_FPS)
 CLIP_NEW = CONFIGS['new']
+# The wheel clip's car accelerates at ROLL_ACCEL from rest (see the eval), its wheels 0.4834 m in
+# radius: each frame is stamped with how far they turn in it.
+ROLL_ACCEL, WHEEL_RADIUS = 6.25, 0.4834
+WHEEL_TOP_DEG = round(math.degrees(ROLL_ACCEL * 4 / WHEEL_RADIUS / CLIP_FPS))
+
 SHOWCASE = [
     # (id, eval scene, first frame, last frame, title, caption). Frames are counted at 60 fps;
     # `clip_frames` gives the eval frames that cover the same time at CLIP_FPS.
     ('motion', 'motion', 1, 240, 'Motion graphics', 'Flat 2D shapes under an orthographic camera: a propeller that spins up from rest and back down, sliding bars, a ball bouncing off the edges, a disc in four coloured quadrants that spins up faster still, and a logo sting. Loops every 4 s.'),
-    ('wheel', 'wheel', 1, 240, 'Spinning wheels', 'A Porsche 911 accelerating from a standstill, the camera tracking alongside: over 4 s its wheels spin up from still to 99&deg; a frame, shown in the corner, so you can see where each filter gives out.'),
+    ('wheel', 'wheel', 1, 240, 'Spinning wheels', f'A Porsche 911 accelerating from a standstill, the camera tracking alongside: over 4 s its wheels spin up from still to {WHEEL_TOP_DEG}&deg; a frame, shown in the corner, so you can see where each filter gives out.'),
     ('tracers', 'tracers', 50, 130, 'Tracers', 'Coloured rounds crossing the sky past a static camera.'),
     ('run', 'run', 20, 100, 'Runner, close up', 'A runner passing just in front of the camera.'),
     ('turn', 'car_turn', 32, 92, 'Car turn', 'A race car cornering at 30 m/s past a static camera.'),
@@ -54,9 +62,6 @@ SHOWCASE = [
     ('test', 'test', 80, 240, 'Test scene', 'A runner in place, a fast pillar and boxes over a plain wall, one flying at the camera, a propeller facing it and a patterned wheel turned away from it.'),
 ]
 
-# The wheel clip's car accelerates at ROLL_ACCEL from rest (see the eval), its wheels 0.4834 m in
-# radius: each frame is stamped with how far they turn in it.
-ROLL_ACCEL, WHEEL_RADIUS = 6.25, 0.4834
 
 
 def clip_frames(a, b):
@@ -161,7 +166,7 @@ _inputs = None
 # to any scene. Bump a scene's entry when its code in the eval changes, and EVAL_EPOCH when code
 # every scene shares does (capture, clock, lighting, the camera).
 EVAL_EPOCH = 1
-SCENE_EPOCH = {'motion': 4, 'wheel': 3, 'test': 4, 'disc': 2, 'run': 2, 'car_turn': 2}
+SCENE_EPOCH = {'motion': 5, 'wheel': 3, 'test': 4, 'disc': 2, 'run': 2, 'car_turn': 2}
 
 
 def render_key(env):
@@ -380,7 +385,7 @@ def stage_gt(force):
 # The motion clip again, against its ground truth: every frame rendered without blur at GTCLIP_SUBFRAMES
 # instants across the shutter, averaged in HDR. Both are kept at half resolution to bound the cache.
 GTCLIP_SCENE = 'motion'
-GTCLIP_SUBFRAMES = 32
+GTCLIP_SUBFRAMES = 16  # enough for a 180 degree shutter: half the motion of a 360 one
 # Where the `motion` scene puts the propeller: its orthographic view is 16 units wide, and the
 # hub sits 0.6 units above the middle. The blades reach 1.9 units out.
 MOTION_VIEW_WIDTH = 16.0
@@ -447,29 +452,29 @@ def stage_gtclip(force):
     new = np.load(d / 'new.npy', mmap_mode='r')
     media = OUT / 'media'
     media.mkdir(parents=True, exist_ok=True)
-    out = media / 'gtclip.mp4'
-    key = file_hash(d / 'gt.stamp') + file_hash(d / 'new.stamp') + f'x{LOOP_REPEAT.get(GTCLIP_SCENE, 1)}'
-    estamp = CACHE / 'encode' / 'gtclip.stamp'
-    if force or not (out.exists() and estamp.exists() and estamp.read_text() == key):
-        tmp = CACHE / 'encode' / 'gtclip'
+    # Two videos, ground truth and new, for a split player like the one at the top of the page.
+    repeat = LOOP_REPEAT.get(GTCLIP_SCENE, 1)
+    for side, frames in (('gt', gt), ('new', new)):
+        out = media / f'gtclip_{side}.mp4'
+        key = file_hash(d / f'{side}.stamp') + f'x{repeat}'
+        estamp = CACHE / 'encode' / f'gtclip_{side}.stamp'
+        if not force and out.exists() and estamp.exists() and estamp.read_text() == key:
+            continue
+        tmp = CACHE / 'encode' / f'gtclip_{side}'
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True)
-        h, w = gt.shape[1:3]
-        gap = 8
         for i in range(n):
-            sheet = Image.new('RGB', (2 * w + gap, h), (0, 0, 0))
-            sheet.paste(Image.fromarray(display(np.asarray(new[i]))), (0, 0))
-            sheet.paste(Image.fromarray(display(np.asarray(gt[i]))), (w + gap, 0))
-            for k in range(LOOP_REPEAT.get(GTCLIP_SCENE, 1)):
-                sheet.save(tmp / f'{k * n + i:04d}.png')
+            im = Image.fromarray(display(np.asarray(frames[i])))
+            for k in range(repeat):
+                im.save(tmp / f'{k * n + i:04d}.png')
             if i == 0:
-                sheet.save(media / 'gtclip.jpg', quality=85)
+                im.save(media / f'gtclip_{side}.jpg', quality=85)
         subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-framerate', str(CLIP_FPS), '-i', str(tmp / '%04d.png'),
                         '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '20', '-preset', 'slow',
                         '-movflags', '+faststart', '-an', str(out)], check=True)
         shutil.rmtree(tmp)
         estamp.write_text(key)
-        log(f'encode gtclip: {out.stat().st_size // 1024} KiB')
+        log(f'encode gtclip_{side}: {out.stat().st_size // 1024} KiB')
 
 
 def propeller_profiles():
@@ -830,9 +835,16 @@ def stamp_label(im, text):
 # Page
 # ---------------------------------------------------------------------------------------------
 
+# Bevy's ACES Fitted (Stephen Hill's fit), which the clips are rendered with.
+ACES_IN = np.array([[0.59719, 0.35458, 0.04823], [0.07600, 0.90834, 0.01566], [0.02840, 0.13383, 0.83777]])
+ACES_OUT = np.array([[1.60475, -0.53108, -0.07367], [-0.10208, 1.10813, -0.00605], [-0.00327, -0.07276, 1.07602]])
+
+
 def display(a):
-    """The fixed display curve scores are measured in: Reinhard, then sRGB."""
-    v = np.nan_to_num(a).clip(0) / (1 + np.nan_to_num(a).clip(0))
+    """The display curve scores are measured in, as the clips are shown: ACES Fitted, then sRGB."""
+    c = np.nan_to_num(np.asarray(a, np.float32)).clip(0) @ ACES_IN.T
+    c = (c * (c + 0.0245786) - 0.000090537) / (c * (0.983729 * c + 0.4329510) + 0.238081)
+    v = (c @ ACES_OUT.T).clip(0, 1)
     return (np.where(v <= 0.0031308, 12.92 * v, 1.055 * np.power(v, 1 / 2.4) - 0.055) * 255).clip(0, 255).astype(np.uint8)
 
 
@@ -952,6 +964,8 @@ details.tv summary{cursor:pointer;color:var(--mute);font-size:14px}
 .stage.old .divider,.stage.new .divider{display:none}
 .stage.split{cursor:ew-resize;touch-action:pan-y}
 .tw{overflow-x:auto}
+dialog.lightbox{padding:0;border:0;background:none;max-width:96vw;max-height:94vh;overflow:visible}dialog.lightbox::backdrop{background:rgba(0,0,0,.85)}dialog.lightbox img{display:block;max-width:96vw;max-height:94vh;width:auto;height:auto;cursor:zoom-out}dialog.lightbox button{position:absolute;top:-14px;right:-14px;width:36px;height:36px;border-radius:50%;border:0;background:#fff;color:#000;font-size:22px;line-height:1;cursor:pointer}
+svg.diagram a{cursor:zoom-in}
 svg.diagram{width:100%;height:auto;display:block;color:var(--ink);font-family:inherit}svg.diagram text{fill:currentColor;font-size:13px}svg.diagram .h{font-weight:600;font-size:14px}svg.diagram .s{fill:var(--mute);font-size:12px}svg.diagram .streak{fill:currentColor;opacity:.18}
 table{border-collapse:collapse;font-size:15px;min-width:520px;margin:8px 0 12px}
 th{color:var(--mute);font-weight:600;text-align:right;padding:6px 12px}
@@ -1056,6 +1070,13 @@ JS = r'''
     else if(e.key==='['&&i>0){c.rate.selectedIndex=i-1;apply(c);}
     else if(e.key===']'&&i<o.length-1){c.rate.selectedIndex=i+1;apply(c);}
   });
+  // Full-resolution images open over the page instead of on a page of their own.
+  const box=document.createElement('dialog');box.className='lightbox';
+  box.innerHTML='<img alt=""><button type="button" aria-label="Close">&times;</button>';
+  document.body.append(box);
+  box.addEventListener('click',()=>box.close());
+  document.querySelectorAll('a[href$="_full.jpg"]').forEach(a=>a.addEventListener('click',e=>{
+    e.preventDefault();box.querySelector('img').src=a.getAttribute('href');box.showModal();}));
   // The scene picker swaps a scene's two videos into the one player.
   const pl=document.getElementById('player');
   if(pl&&clips.length){
@@ -1139,6 +1160,16 @@ def html_attr(s):
     return s.replace('&', '&amp;').replace("'", '&#39;').replace('<', '&lt;')
 
 
+def player_markup(cid, title, period, left='Old', right='New', left_name='old filter', right_name='new',
+                  left_src=None, right_src=None):
+    """The split player: two videos, the right one cut off at a divider that can be dragged."""
+    left_src = left_src or f'{cid}_old'
+    right_src = right_src or f'{cid}_new'
+    period_attr = f' data-period="{period}"' if period else ''
+    return f'''<div class="media"><div class="stage split"{period_attr} role="img" aria-label="{title}: {left_name} on the left, {right_name} on the right; Split, {left} and {right} below change the view"><video class="vo" src="media/{left_src}.mp4" poster="media/{left_src}.jpg" muted loop playsinline preload="auto"></video><video class="vn" src="media/{right_src}.mp4" poster="media/{right_src}.jpg" muted loop playsinline preload="auto"></video><i class="divider"></i><span class="badge bo">{left}</span><span class="badge bn">{right}</span></div>
+<div class="ctl" role="group" aria-label="Playback"><button type="button" class="pp" aria-label="Pause">❚❚</button><button type="button" class="sb" aria-label="Back one frame">⏮</button><button type="button" class="sf" aria-label="Forward one frame">⏭</button><input type="range" class="scrub" min="0" max="0" step="1" value="0" aria-label="Frame"><span class="fr">0/0</span><select class="rate" aria-label="Speed"><option value="0.125">⅛×</option><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option></select><i class="sep"></i><span class="ab" role="group" aria-label="Filter shown"><button type="button" data-show="split" aria-pressed="true">Split</button><button type="button" data-show="old" aria-pressed="false">{left}</button><button type="button" data-show="new" aria-pressed="false">{right}</button></span></div></div></div>'''
+
+
 def export_site():
     """Copies the page and the media it references to report/site, which GitHub Pages serves."""
     site = HERE / 'site'
@@ -1165,6 +1196,8 @@ def stage_html(force):
     # Thumbnails of each pass, captured once from the plugin's debug output (see report/passes).
     for f in (CRATE / 'report' / 'passes').glob('*.jpg'):
         shutil.copy(f, media / f'pass_{f.name}')
+    a, b = clip_frames(1, 240)
+    gt_period = (b - a + 1) if LOOP_REPEAT.get(GTCLIP_SCENE, 1) > 1 else 0
     spin_rows = ''
     for deg in SPIN_SPEEDS:
         vals = [spin_rmse(deg, cfg) for cfg, _, _ in SPIN_CONFIGS]
@@ -1182,8 +1215,7 @@ def stage_html(force):
                      for i, s in enumerate(picks))
     scenes = f'''<div class="scene hero" id="player" data-scenes='{html_attr(json.dumps(picks))}'><div class="txt"><span class="num">01</span><h3>{first["title"]}</h3><p>{first["cap"]}</p></div>
 <div class="picker" role="tablist" aria-label="Scene">{picker}</div>
-<div class="media"><div class="stage split"{f' data-period="{first["period"]}"' if first["period"] else ''} role="img" aria-label="{first["title"]}: old filter on the left, new on the right; Split, Old and New below change the view"><video class="vo" src="media/{first["id"]}_old.mp4" poster="media/{first["id"]}_old.jpg" muted loop playsinline preload="auto"></video><video class="vn" src="media/{first["id"]}_new.mp4" poster="media/{first["id"]}_new.jpg" muted loop playsinline preload="auto"></video><i class="divider"></i><span class="badge bo">Old</span><span class="badge bn">New</span></div>
-<div class="ctl" role="group" aria-label="Playback"><button type="button" class="pp" aria-label="Pause">❚❚</button><button type="button" class="sb" aria-label="Back one frame">⏮</button><button type="button" class="sf" aria-label="Forward one frame">⏭</button><input type="range" class="scrub" min="0" max="0" step="1" value="0" aria-label="Frame"><span class="fr">0/0</span><select class="rate" aria-label="Speed"><option value="0.125">⅛×</option><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option></select><i class="sep"></i><span class="ab" role="group" aria-label="Filter shown"><button type="button" data-show="split" aria-pressed="true">Split</button><button type="button" data-show="old" aria-pressed="false">Old</button><button type="button" data-show="new" aria-pressed="false">New</button></span></div></div></div>'''
+{player_markup(first['id'], first['title'], first['period'])}'''
 
     rows, groups = [], []
     for scene, title, frames, n in GROUND_TRUTH:
@@ -1244,7 +1276,7 @@ def stage_html(force):
 </div>
 <nav><div class="scroll"><a href="#outline">Reconstruction</a><a href="#accuracy">Error</a><a href="#spin">Spinning wheels</a><a href="#camera">Camera motion</a><a href="#shutter">Shutter angle</a><a href="#perf">Performance</a><a href="#limits">Limits</a></div></nav>
 <section>
-<p>I rendered every clip at 30 fps with a 360&deg; shutter, open for the whole of each frame, and they play at real speed, at 2560&times;1440 with MSAA and no TAA. The new filter runs at its defaults: 8 samples, half resolution and velocity history (introduced <a href="#spin">below</a>). Keys act on the player: <b>s</b> for split, <b>o</b>/<b>n</b> or <b>f</b> to flip, space to pause, &larr; &rarr; to step a frame, [ ] for speed.</p>
+<p>I rendered every clip at the plugin&rsquo;s defaults, {CLIP_FPS} fps with a {CLIP_SHUTTER_DEG}&deg; shutter, open for {"half" if CLIP_SHUTTER_DEG == 180 else "part"} of each frame, and they play at real speed, at 2560&times;1440 with MSAA and no TAA. The new filter runs at its defaults: 8 samples, half resolution and velocity history (introduced <a href="#spin">below</a>). Keys act on the player: <b>s</b> for split, <b>o</b>/<b>n</b> or <b>f</b> to flip, space to pause, &larr; &rarr; to step a frame, [ ] for speed.</p>
 <h2 id="outline">Blur that leaves the outline</h2>
 <p>Post-process motion blur is a gather: each pixel averages samples taken from the rendered frame. Bevy&rsquo;s current filter, which I wrote inspired by GPU Gems 3 (with its own handling of depth between samples), has each pixel sample along its own motion. A background pixel has none, so it never picks up an object passing over it, and the blur stays inside the object&rsquo;s outline. The new filter I&rsquo;ve written is a reconstruction filter: each pixel also samples along the fastest motion near it, and keeps the samples whose motion carries them over the pixel while the shutter is open. That rebuilds what the pixel would have seen, background included.</p>
 <figure><svg class="diagram" style="max-width:820px;margin:0 auto" viewBox="0 0 720 230" role="img" aria-label="A background pixel beside a moving object: the old filter samples only the pixel&rsquo;s own motion and misses the object; the new filter samples along the nearby object&rsquo;s motion and picks it up."><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs><text x="170" y="22" text-anchor="middle" class="h">Per-pixel (old)</text><rect x="40" y="70" width="150" height="50" rx="4" class="streak"/><rect x="90" y="70" width="50" height="50" rx="4" fill="currentColor" opacity=".85"/><line x1="100" y1="145" x2="150" y2="145" stroke="currentColor" stroke-width="2" marker-end="url(#ah)"/><text x="125" y="165" text-anchor="middle" class="s">object motion</text><rect x="169" y="89" width="12" height="12" fill="none" stroke="#ffa31a" stroke-width="2.5"/><text x="175" y="60" text-anchor="middle" class="s">pixel</text><text x="170" y="200" text-anchor="middle" class="s">samples along its own motion: none,</text><text x="170" y="217" text-anchor="middle" class="s">so it never picks up the object</text><text x="540" y="22" text-anchor="middle" class="h">Reconstruction (new)</text><rect x="410" y="70" width="150" height="50" rx="4" class="streak"/><rect x="460" y="70" width="50" height="50" rx="4" fill="currentColor" opacity=".85"/><line x1="470" y1="145" x2="520" y2="145" stroke="currentColor" stroke-width="2" marker-end="url(#ah)"/><text x="495" y="165" text-anchor="middle" class="s">object motion</text><rect x="539" y="89" width="12" height="12" fill="none" stroke="#ffa31a" stroke-width="2.5"/><text x="545" y="60" text-anchor="middle" class="s">pixel</text><circle cx="457" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="479" cy="95" r="4" fill="#ffa31a" stroke="#ffa31a" stroke-width="1.5"/><circle cx="501" cy="95" r="4" fill="#ffa31a" stroke="#ffa31a" stroke-width="1.5"/><circle cx="523" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="545" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="567" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="589" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="611" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="633" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><text x="540" y="200" text-anchor="middle" class="s">samples along the fastest motion nearby;</text><text x="540" y="217" text-anchor="middle" class="s">those whose motion crosses the pixel count</text></svg><figcaption>A still background pixel just ahead of a moving object. Its own motion is zero, so the old filter leaves it as it was and the blur stops at the object&rsquo;s outline. The new filter samples along the fastest motion in the pixel&rsquo;s neighbourhood and keeps the samples (filled) whose motion carries them over the pixel during the shutter.</figcaption></figure>
@@ -1278,10 +1310,10 @@ def stage_html(force):
 <div class="tw"><table>
 <thead><tr><th>Disc speed</th>{''.join(f'<th>{label}</th>' for _, label, _ in SPIN_CONFIGS)}</tr></thead>
 <tbody>{spin_rows}</tbody></table></div>
-<p>The <a href="#player" data-scene="wheel">spinning wheels</a> clip at the top shows the same on a car: its wheels spin up from still to 99&deg; a frame over 4 s, with the speed in the corner of each frame, so you can find where each filter gives out.</p>
+<p>The <a href="#player" data-scene="wheel">spinning wheels</a> clip at the top shows the same on a car: its wheels spin up from still to {WHEEL_TOP_DEG}&deg; a frame over 4 s, with the speed in the corner of each frame, so you can find where each filter gives out.</p>
 <h3 id="gtclip">In motion, against ground truth</h3>
-<p>The motion graphics clip again, with its ground truth beside it: each frame rendered without blur at {GTCLIP_SUBFRAMES} instants across the 360&deg; shutter and averaged in HDR, with bloom off in both. The quadrant disc spins up to 108&deg; a frame and back down twice in the loop. Velocity history fits each point&rsquo;s turn from its last three positions, so the disc blurs along its circles at every speed. Without it, each point blurs along the straight line between where it was and where it is, which cuts across the disc more and more as it spins faster.</p>
-<figure class="grid2"><video src="media/gtclip.mp4" poster="media/gtclip.jpg" controls loop muted playsinline preload="metadata"></video><figcaption>Left: new filter. Right: ground truth.</figcaption></figure>
+<p>The motion graphics clip again, with its ground truth beside it: each frame rendered without blur at {GTCLIP_SUBFRAMES} instants across the {CLIP_SHUTTER_DEG}&deg; shutter and averaged in HDR, with bloom off in both. The quadrant disc spins up to {QUAD_PEAK_DEG}&deg; a frame and back down twice in the loop. Velocity history fits each point&rsquo;s turn from its last three positions, so the disc blurs along its circles at every speed. Without it, each point blurs along the straight line between where it was and where it is, which cuts across the disc more and more as it spins faster.</p>
+<div class="scene hero gtplayer"><div class="media">{player_markup("gtclip", "Motion graphics against ground truth", gt_period, left="Truth", right="New", left_name="ground truth", right_name="new filter", left_src="gtclip_gt", right_src="gtclip_new")}</div><p class="cap">Left of the divider: ground truth. Right: the new filter.</p></div>
 {gtclip_error_chart('Error (RMSE, 0&ndash;255) from the ground truth for every frame of the clip. Error without velocity history peaks while the disc spins fastest.')[0]}
 {profile_chart('How much of the time a blade covers each point across one blade&rsquo;s blur, at the propeller&rsquo;s fastest frame, at two distances from the hub. A blade covers a point for part of the frame, so the blur ramps up over a blade&rsquo;s width and is flat where the blade passed over the point throughout. Angles are from the middle of the blur.')}
 <p>It costs 0.3&ndash;0.7 ms a frame at 2560&times;1440 on the M5 MacBook Air, about a third of the blur’s cost, most of it in reading back the previous motion, and 15 MB of memory. Turned off, none of it is compiled in. In the scenes above where little turns by more than a few degrees a frame, it changes the error by under 3%.</p>

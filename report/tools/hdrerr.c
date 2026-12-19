@@ -5,7 +5,7 @@
 // Inputs are raw dumps from the eval's MB_HDR mode: u32 width, u32 height, then RGBA f16 rows of
 // linear scene color with no tonemapping. Ground truth is the plain average of the sub-frames, as
 // a camera integrates light over the shutter. Truth and test are then put through the same fixed
-// display transform (Reinhard per channel, sRGB encode, 0-255) and compared there.
+// display transform (Bevy's ACES Fitted, sRGB encode, 0-255) and compared there.
 // Mask: pixels where truth or test differs from the sharp frame by more than 8/255 after the
 // transform, which leaves out the frame-to-frame render noise of static pixels.
 // Preview (optional): top half truth, bottom half test, both through the display transform,
@@ -39,9 +39,20 @@ static Img load(const char *path) {
     return img;
 }
 
-static float display(float v) {
-    v = v / (1.0f + v);
-    return 255.0f * (v <= 0.0031308f ? 12.92f * v : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f);
+// Bevy's ACES Fitted (Stephen Hill's fit), which the clips are rendered with, then sRGB.
+static void display(const float in[3], float out[3]) {
+    static const float m_in[3][3] = {{0.59719f, 0.35458f, 0.04823f}, {0.07600f, 0.90834f, 0.01566f}, {0.02840f, 0.13383f, 0.83777f}};
+    static const float m_out[3][3] = {{1.60475f, -0.53108f, -0.07367f}, {-0.10208f, 1.10813f, -0.00605f}, {-0.00327f, -0.07276f, 1.07602f}};
+    float c[3];
+    for (int r = 0; r < 3; r++) {
+        float v = m_in[r][0] * in[0] + m_in[r][1] * in[1] + m_in[r][2] * in[2];
+        c[r] = (v * (v + 0.0245786f) - 0.000090537f) / (v * (0.983729f * v + 0.4329510f) + 0.238081f);
+    }
+    for (int r = 0; r < 3; r++) {
+        float v = m_out[r][0] * c[0] + m_out[r][1] * c[1] + m_out[r][2] * c[2];
+        v = v < 0 ? 0 : v > 1 ? 1 : v;
+        out[r] = 255.0f * (v <= 0.0031308f ? 12.92f * v : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f);
+    }
 }
 
 static void write_bmp(const char *path, int w, int h, const uint8_t *rgb) {
@@ -87,9 +98,11 @@ int main(int argc, char **argv) {
     uint8_t *truth8 = malloc(np * 3), *test8 = malloc(np * 3);
     for (size_t i = 0; i < np; i++) {
         float d_gt = 0, d_test = 0, e2 = 0, e1 = 0, s2 = 0;
+        float acc_px[3] = {acc[i * 3] / nsub, acc[i * 3 + 1] / nsub, acc[i * 3 + 2] / nsub};
+        float tv[3], shv[3], tev[3];
+        display(acc_px, tv); display(sharp.rgb + i * 3, shv); display(test.rgb + i * 3, tev);
         for (int c = 0; c < 3; c++) {
-            float t = display(acc[i * 3 + c] / nsub);
-            float sh = display(sharp.rgb[i * 3 + c]), te = display(test.rgb[i * 3 + c]);
+            float t = tv[c], sh = shv[c], te = tev[c];
             truth8[i * 3 + c] = (uint8_t)(t + 0.5f); test8[i * 3 + c] = (uint8_t)(te + 0.5f);
             d_gt = fmaxf(d_gt, fabsf(t - sh)); d_test = fmaxf(d_test, fabsf(te - sh));
             e2 += (te - t) * (te - t); e1 += fabsf(te - t); s2 += (sh - t) * (sh - t);

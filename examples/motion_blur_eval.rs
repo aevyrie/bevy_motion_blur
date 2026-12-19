@@ -1358,7 +1358,7 @@ fn spawn_forest_ground(
     materials: &mut Assets<StandardMaterial>,
     road: bool,
 ) {
-    // Grassy meadow, one texture tile every 4 m.
+    // Desert gravel; the texture covers 2.48 m.
     commands.spawn((
         Mesh3d(
             meshes.add(
@@ -1370,7 +1370,15 @@ fn spawn_forest_ground(
                     .unwrap(),
             ),
         ),
-        MeshMaterial3d(tiling_material(asset_server, materials, "aerial_grass_rock/aerial_grass_rock", "diff", 200.0)),
+        MeshMaterial3d({
+            let ground = tiling_material(asset_server, materials, "gravelly_sand/gravelly_sand", "diff", 800.0 / 2.48);
+            // The scan is bright enough to wash out to white in full sun: darkened, it reads as
+            // warm desert gravel.
+            if let Some(mut m) = materials.get_mut(&ground) {
+                m.base_color = Color::srgb(0.55, 0.55, 0.55);
+            }
+            ground
+        }),
     ));
     if !road {
         return;
@@ -3093,9 +3101,9 @@ fn animate_motion_graphics(clock: Res<Clock>, mut shapes: Query<(&Graphic, &mut 
                 // Blades are capsules along y; push each out from the hub along its own axis.
                 // Spins up from rest to PEAK and back down twice per MOTION_LOOP: the speed goes
                 // as sin² of the phase, so the blur grows from nothing and shrinks again. That
-                // turns it PEAK · MOTION_LOOP / 2 per loop, 6 whole turns, so it ends where it
-                // began. At its peak it turns 18° a frame at 60 fps.
-                const PEAK: f32 = 6.0 * PI;
+                // turns it PEAK · MOTION_LOOP / 2 per loop, 12 whole turns, so it ends where it
+                // began. At its peak it turns 36° a frame at 60 fps.
+                const PEAK: f32 = 12.0 * PI;
                 let w = 4.0 * PI / MOTION_LOOP;
                 let a = angle + PEAK * (t / 2.0 - ops::sin(w * t) / (2.0 * w));
                 let rotation = Quat::from_rotation_z(a);
@@ -3122,10 +3130,10 @@ fn animate_motion_graphics(clock: Res<Clock>, mut shapes: Query<(&Graphic, &mut 
                 Transform::from_xyz(x, y, 0.3)
             }
             Graphic::Quadrant(center, angle) => {
-                // As the propeller, but backwards and three times as fast: 18 whole turns per
-                // MOTION_LOOP, so it ends where it began. At its peak it turns 54° a frame at
+                // As the propeller, but backwards and three times as fast: 36 whole turns per
+                // MOTION_LOOP, so it ends where it began. At its peak it turns 108° a frame at
                 // 60 fps.
-                const PEAK: f32 = -18.0 * PI;
+                const PEAK: f32 = -36.0 * PI;
                 let w = 4.0 * PI / MOTION_LOOP;
                 let a = angle + PEAK * (t / 2.0 - ops::sin(w * t) / (2.0 * w));
                 Transform::from_translation(center).with_rotation(Quat::from_rotation_z(a))

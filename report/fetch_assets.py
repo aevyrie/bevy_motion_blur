@@ -31,6 +31,10 @@ FILES = {
     # Car (car_turn scene): by CassioFernandes, CC-BY-4.0, via the Objaverse dataset.
     'eval_dl/idr.glb':
         'https://huggingface.co/datasets/allenai/objaverse/resolve/main/glbs/000-028/109ed75bc4df4400a308cbff7cc70f6d.glb',
+    # Ground: "Gravelly Sand" by Dario Barresi, Poly Haven, CC0.
+    'eval_dl/gravelly_sand/gravelly_sand_diff_2k.png': 'https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/gravelly_sand/gravelly_sand_diff_2k.png',
+    'eval_dl/gravelly_sand/gravelly_sand_nor_gl_2k.png': 'https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/gravelly_sand/gravelly_sand_nor_gl_2k.png',
+    'eval_dl/gravelly_sand/gravelly_sand_arm_2k.png': 'https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/gravelly_sand/gravelly_sand_arm_2k.png',
     # Runner: the three.js example "Soldier" model. (Older local copies had its JPEG textures
     # re-encoded as PNG; with Bevy's `jpeg` feature on, the original loads as it is.)
     'eval_dl/Soldier.glb': 'https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/models/gltf/Soldier.glb',
