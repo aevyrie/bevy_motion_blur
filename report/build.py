@@ -1146,7 +1146,11 @@ def export_site():
     shutil.rmtree(site, ignore_errors=True)
     (site / 'media').mkdir(parents=True)
     (site / 'index.html').write_text(page)
-    for ref in sorted(set(re.findall(r'media/[\w./-]+', page))):
+    refs = set(re.findall(r'media/[\w./-]+', page))
+    # The player builds each clip's paths in script: media/<id>_old.mp4 and so on.
+    for sid, *_ in SHOWCASE:
+        refs |= {f'media/{sid}_{side}.{ext}' for side in ('old', 'new') for ext in ('mp4', 'jpg')}
+    for ref in sorted(refs):
         shutil.copy2(OUT / ref, site / ref)
     log(f'site: {len(list((site / "media").iterdir()))} media files')
 
