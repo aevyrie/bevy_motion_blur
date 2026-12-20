@@ -496,8 +496,16 @@ fn capture(
     // comparisons in HDR: width and height as u32, then RGBA f16 rows.
     let hdr = std::env::var("MB_HDR").is_ok();
     let ext = if hdr { "hdr16" } else { "png" };
-    if offscreen.1.contains(&frame) {
-        let path = format!("screenshot-f{:03}.{ext}", frame);
+    // `MB_ACCUM=N` (with `MB_HDR`): in each `MB_ACCUM_STRIDE` (default N) frames, sums the middle
+    // N into one image, named after the frame divided by the stride. A ground truth of N instants
+    // a frame is then one run of the scene at 1/stride of the time scale, averaged on the way out
+    // instead of written out N times over; a stride of twice N keeps a 180 degree shutter's.
+    let accum: u32 = std::env::var("MB_ACCUM").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    let stride: u32 = std::env::var("MB_ACCUM_STRIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(accum).max(accum);
+    let name = |f: u32| format!("screenshot-f{:03}.{ext}", f / stride);
+    let open = |f: u32| (f % stride).wrapping_sub((stride - accum) / 2) < accum;
+    if offscreen.1.contains(&frame) && open(frame) {
+        let path = name(frame);
         let mut screenshot = commands
             .spawn(bevy::render::view::screenshot::Screenshot::image(offscreen.0.clone()));
         if hdr {
@@ -505,10 +513,26 @@ fn capture(
                 move |captured: On<bevy::render::view::screenshot::ScreenshotCaptured>| {
                     let image = &captured.image;
                     let size = image.size();
+                    let data = image.data.as_deref().unwrap_or_default();
+                    let data = if accum > 1 {
+                        let mut sums = ACCUM.lock().unwrap();
+                        let (sum, n) = sums.entry(frame / stride).or_insert_with(|| (vec![0.0; data.len() / 2], 0));
+                        for (s, h) in sum.iter_mut().zip(data.chunks_exact(2)) {
+                            *s += f16_to_f32(u16::from_le_bytes([h[0], h[1]]));
+                        }
+                        *n += 1;
+                        if *n < accum {
+                            return;
+                        }
+                        let (sum, _) = sums.remove(&(frame / stride)).unwrap();
+                        sum.iter().flat_map(|&s| f32_to_f16(s / accum as f32).to_le_bytes()).collect::<Vec<u8>>()
+                    } else {
+                        data.to_vec()
+                    };
                     let mut bytes = Vec::new();
                     bytes.extend_from_slice(&size.x.to_le_bytes());
                     bytes.extend_from_slice(&size.y.to_le_bytes());
-                    bytes.extend_from_slice(image.data.as_deref().unwrap_or_default());
+                    bytes.extend_from_slice(&data);
                     let tmp = format!("{path}.tmp");
                     std::fs::write(&tmp, bytes).unwrap();
                     std::fs::rename(tmp, &path).unwrap();
@@ -523,10 +547,53 @@ fn capture(
     let written = offscreen
         .1
         .iter()
-        .all(|f| std::path::Path::new(&format!("screenshot-f{f:03}.{ext}")).exists());
+        .all(|&f| std::path::Path::new(&name(f)).exists());
     if frame > last && (written || frame > last + 2000) {
         exit.write(AppExit::Success);
     }
+}
+
+/// Running sums for `MB_ACCUM`, by output frame, with how many frames each holds.
+static ACCUM: std::sync::Mutex<std::collections::BTreeMap<u32, (Vec<f32>, u32)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn f16_to_f32(h: u16) -> f32 {
+    let (sign, exp, man) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as u32, (h & 0x3ff) as u32);
+    let v = match exp {
+        0 => man as f32 * 2f32.powi(-24),
+        31 => if man == 0 { f32::INFINITY } else { f32::NAN },
+        e => (1.0 + man as f32 / 1024.0) * 2f32.powi(e as i32 - 15),
+    };
+    if sign == 1 { -v } else { v }
+}
+
+fn f32_to_f16(v: f32) -> u16 {
+    let b = v.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    if v.is_nan() {
+        return 0x7e00;
+    }
+    let a = v.abs();
+    if a >= 65520.0 {
+        return sign | 0x7c00;
+    }
+    if a < 2f32.powi(-24) * 0.5 {
+        return sign;
+    }
+    if a < 2f32.powi(-14) {
+        return sign | (a / 2f32.powi(-24)).round() as u16;
+    }
+    let e = a.log2().floor() as i32;
+    let mut man = ((a / 2f32.powi(e) - 1.0) * 1024.0).round() as u32;
+    let mut e = e + 15;
+    if man == 1024 {
+        man = 0;
+        e += 1;
+    }
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    sign | ((e as u16) << 10) | man as u16
 }
 
 fn setup_camera(
@@ -1252,7 +1319,7 @@ fn setup_scene(
                 Vehicle::Car,
                 Mover::ForestCar,
             );
-            spawn_forest(&mut commands, &asset_server, ForestLayout::Road);
+            spawn_forest(&mut commands, &asset_server);
         }
         Scene::Test => {
             *camera = Transform::from_xyz(0.0, 1.5, 6.0).looking_at(Vec3::new(0.0, 1.5, -2.0), Vec3::Y);
@@ -1373,9 +1440,14 @@ fn spawn_forest_ground(
         MeshMaterial3d({
             let ground = tiling_material(asset_server, materials, "gravelly_sand/gravelly_sand", "diff", 800.0 / 2.48);
             // The scan is bright enough to wash out to white in full sun: darkened, it reads as
-            // warm desert gravel.
+            // warm desert gravel. Fully rough and flat: its fine normals and gloss sparkle in the
+            // sun, which no anti-aliasing in these clips would hide.
             if let Some(mut m) = materials.get_mut(&ground) {
                 m.base_color = Color::srgb(0.55, 0.55, 0.55);
+                m.normal_map_texture = None;
+                m.metallic_roughness_texture = None;
+                m.metallic = 0.0;
+                m.perceptual_roughness = 1.0;
             }
             ground
         }),
@@ -1521,13 +1593,6 @@ fn spawn_vehicle(
     parent
 }
 
-enum ForestLayout {
-    /// Trees around a clearing, seen from its middle.
-    Clearing,
-    /// Trees lining a winding road.
-    Road,
-}
-
 /// Distance from the road center of the lane the `forest_fly` camera tracks along.
 const FLY_LANE: f32 = 12.0;
 
@@ -1536,7 +1601,7 @@ fn road_z(x: f32) -> f32 {
     9.0 * ops::sin(x / 22.0) + 3.0 * ops::sin(x / 7.0)
 }
 
-fn spawn_forest(commands: &mut Commands, asset_server: &AssetServer, layout: ForestLayout) {
+fn spawn_forest(commands: &mut Commands, asset_server: &AssetServer) {
     // Photoscanned assets use offline-decimated copies (`_lod`, trees ~100k triangles each).
     let load = |path: &str| -> Handle<WorldAsset> {
         // Every forest asset goes through the offline decimator, which also bakes tangents.
@@ -1591,74 +1656,38 @@ fn spawn_forest(commands: &mut Commands, asset_server: &AssetServer, layout: For
         }
     };
 
-    match layout {
-        ForestLayout::Clearing => {
-            // A forest surrounding a meadow, open towards the jet's path.
-            // In the browser, a third of the trees and a quarter of the ground cover: the full
-            // forest is millions of triangles, drawn again for each shadow cascade, which WebGPU
-            // runs at a couple of frames per second.
-            let keep = |k: u32, every: u32| !cfg!(target_arch = "wasm32") || k % every == 0;
-            for k in 0..170u32 {
-                if !keep(k, 3) {
+    let mut x = -170.0;
+    let mut k = 0u32;
+    while x < 170.0 {
+        for side in [-1.0f32, 1.0] {
+            // Two to three trees per side every 4 m, from the road edge into the forest.
+            for row in 0..3 {
+                k += 1;
+                if row == 2 && hash(k * 3) < 0.5 {
                     continue;
                 }
-                let a = hash(k * 7) * TAU;
-                let r = 30.0 + 90.0 * hash(k * 11).sqrt();
-                let p = Vec3::new(r * ops::cos(a), 0.0, r * ops::sin(a));
-                // Keep the low sky over the meadow open in front of the camera.
-                if p.z < 0.0 && p.z > -75.0 && p.x.abs() < 70.0 {
+                let offset = 6.0 + row as f32 * 9.0 + 8.0 * hash(k * 5);
+                // Keep a lane clear for the side-tracking camera of `forest_fly`.
+                if side > 0.0 && (offset - FLY_LANE).abs() < 2.5 {
                     continue;
                 }
-                tree(&mut place, p, hash(k * 13));
+                let tx = x + 4.0 * hash(k * 7);
+                tree(&mut place, Vec3::new(tx, 0.0, road_z(tx) + side * offset), hash(k * 29));
             }
-            // Meadow cover, densest near the camera.
-            for k in 0..900u32 {
-                if !keep(k, 4) {
-                    continue;
-                }
-                let a = hash(k * 17 + 5) * TAU;
-                let r = 2.5 + 45.0 * hash(k * 19 + 3).powf(1.6);
-                let p = Vec3::new(r * ops::cos(a), 0.0, r * ops::sin(a));
-                cover(&mut place, p, hash(k * 23 + 7));
+            // Undergrowth along the verge and between the trees.
+            for _ in 0..4 {
+                k += 1;
+                let offset = 4.0 + 18.0 * hash(k * 37).powf(1.5);
+                let cx = x + 4.0 * hash(k * 41);
+                cover(&mut place, Vec3::new(cx, 0.0, road_z(cx) + side * offset), hash(k * 43));
             }
-            place(&rocks, Vec3::new(6.0, 0.0, -10.0), 0.6);
-            place(&log, Vec3::new(-4.5, 0.0, -7.0), 1.0);
-        }
-        ForestLayout::Road => {
-            let mut x = -170.0;
-            let mut k = 0u32;
-            while x < 170.0 {
-                for side in [-1.0f32, 1.0] {
-                    // Two to three trees per side every 4 m, from the road edge into the forest.
-                    for row in 0..3 {
-                        k += 1;
-                        if row == 2 && hash(k * 3) < 0.5 {
-                            continue;
-                        }
-                        let offset = 6.0 + row as f32 * 9.0 + 8.0 * hash(k * 5);
-                        // Keep a lane clear for the side-tracking camera of `forest_fly`.
-                        if side > 0.0 && (offset - FLY_LANE).abs() < 2.5 {
-                            continue;
-                        }
-                        let tx = x + 4.0 * hash(k * 7);
-                        tree(&mut place, Vec3::new(tx, 0.0, road_z(tx) + side * offset), hash(k * 29));
-                    }
-                    // Undergrowth along the verge and between the trees.
-                    for _ in 0..4 {
-                        k += 1;
-                        let offset = 4.0 + 18.0 * hash(k * 37).powf(1.5);
-                        let cx = x + 4.0 * hash(k * 41);
-                        cover(&mut place, Vec3::new(cx, 0.0, road_z(cx) + side * offset), hash(k * 43));
-                    }
-                    if hash(k * 47) < 0.15 {
-                        let cx = x + 2.0;
-                        let h = if hash(k * 53) < 0.5 { &rocks } else { &log };
-                        place(h, Vec3::new(cx, 0.0, road_z(cx) + side * 9.0), 0.7);
-                    }
-                }
-                x += 5.0;
+            if hash(k * 47) < 0.15 {
+                let cx = x + 2.0;
+                let h = if hash(k * 53) < 0.5 { &rocks } else { &log };
+                place(h, Vec3::new(cx, 0.0, road_z(cx) + side * 9.0), 0.7);
             }
         }
+        x += 5.0;
     }
 }
 

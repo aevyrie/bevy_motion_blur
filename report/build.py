@@ -21,7 +21,6 @@ import imageio_ffmpeg
 HERE = Path(__file__).resolve().parent
 CRATE = HERE.parent
 EVAL = CRATE / 'target/release/examples/motion_blur_eval'
-SHADER = CRATE / 'src/motion_blur.wesl'
 CACHE = HERE / 'cache'
 OUT = HERE / 'out'
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
@@ -589,31 +588,36 @@ def stage_score(force):
     """Scores each configuration against ground truth, keeping the HDR output of sheet frames."""
     keep = {(s, f) for s, f, *_ in SHEETS}
     for scene, _, frames, _ in GROUND_TRUTH:
-        gt = CACHE / 'gt' / scene
         for cfg, runs in SCORE_RUNS.items():
-            d = CACHE / 'score' / cfg / scene
-            env = {**GT_ENV, **CONFIGS[cfg], 'MB_MAXBLUR': '1', 'MB_SCENE': scene,
-                   'MB_SHOTS': ','.join(str(f) for f in frames)}
-            key = render_key(env) + f' x{runs}'
-            if not force and stamp_ok(d, key):
-                continue
-            shutil.rmtree(d, ignore_errors=True)
-            scores = {f: [] for f in frames}
-            for r in range(runs):
-                rd = d / f'run{r}'
-                run_eval(rd, env)
-                for f in frames:
-                    hdr = rd / f'screenshot-f{f:03d}.hdr16'
-                    out = subprocess.run([tool('hdrerr'), str(gt / 'sharp' / f'screenshot-f{f:03d}.hdr16'), str(hdr), '-',
-                                          str(gt / f'f{f:03d}.acc')], check=True, capture_output=True, text=True).stdout
-                    scores[f].append({k: float(v) for k, v in re.findall(r'(\w+)=([\d.]+)', out)})
-                    if r == 0 and (scene, f) in keep:
-                        shutil.copy(hdr, d / hdr.name)
-                    hdr.unlink()
-                shutil.rmtree(rd)
-            (d / 'scores.json').write_text(json.dumps(scores))
-            write_stamp(d, key)
-            log(f'score {cfg}/{scene}: ' + ', '.join(f'{f}: {statistics.mean(s["rmse"] for s in v):.2f}' for f, v in scores.items()))
+            score_config(CACHE / 'score' / cfg / scene, CONFIGS[cfg], scene, frames, runs, force,
+                         {f for s, f in keep if s == scene}, f'{cfg}/{scene}')
+
+
+def score_config(d, cfg, scene, frames, runs, force, keep=(), name=''):
+    """Scores the filter with settings `cfg` against the ground truth of `scene` at `frames`, `runs`
+    times over, into d/scores.json; keeps the HDR output of the frames in `keep`."""
+    gt = CACHE / 'gt' / scene
+    env = {**GT_ENV, **cfg, 'MB_MAXBLUR': '1', 'MB_SCENE': scene, 'MB_SHOTS': ','.join(str(f) for f in frames)}
+    key = render_key(env) + f' x{runs}'
+    if not force and stamp_ok(d, key):
+        return
+    shutil.rmtree(d, ignore_errors=True)
+    scores = {f: [] for f in frames}
+    for r in range(runs):
+        rd = d / f'run{r}'
+        run_eval(rd, env)
+        for f in frames:
+            hdr = rd / f'screenshot-f{f:03d}.hdr16'
+            out = subprocess.run([tool('hdrerr'), str(gt / 'sharp' / f'screenshot-f{f:03d}.hdr16'), str(hdr), '-',
+                                  str(gt / f'f{f:03d}.acc')], check=True, capture_output=True, text=True).stdout
+            scores[f].append({k: float(v) for k, v in re.findall(r'(\w+)=([\d.]+)', out)})
+            if r == 0 and f in keep:
+                shutil.copy(hdr, d / hdr.name)
+            hdr.unlink()
+        shutil.rmtree(rd)
+    (d / 'scores.json').write_text(json.dumps(scores))
+    write_stamp(d, key)
+    log(f'score {name}: ' + ', '.join(f'{f}: {statistics.mean(s["rmse"] for s in v):.2f}' for f, v in scores.items()))
 
 
 def rotated_average(sharp, deg, n):
@@ -763,24 +767,7 @@ def stage_timing(force):
     for rnd in range(TIMING_ROUNDS):
         for scene, _ in TIMING:
             for cfg in ('old', 'full', 'new'):
-                d = CACHE / 'timing' / cfg / scene
-                rd = d / f'run{rnd}'
-                env = {**CONFIGS[cfg], 'MB_GPU_TIMING': '1', 'MB_TIMING_WINDOW': '400', 'MB_SHOTS': '500', 'MB_SCENE': scene}
-                key = render_key(env)
-                if not force and stamp_ok(rd, key):
-                    continue
-                shutil.rmtree(rd, ignore_errors=True)
-                run_eval(rd, env)
-                for f in rd.glob('screenshot-*'):
-                    f.unlink()
-                text = (rd / 'run.log').read_text(errors='replace')
-                m = re.findall(r'MBTIMING\[final\] pass=total .*?p10=([\d.]+) med=([\d.]+) p90=([\d.]+)', text)
-                if not m:
-                    raise RuntimeError(f'no timing in {rd}/run.log')
-                p10, med, p90 = map(float, m[-1])
-                (rd / 'total_ms.txt').write_text(str(med))
-                write_stamp(rd, key)
-                log(f'timing {cfg}/{scene} round {rnd + 1}: {med:.2f} ms (p10 {p10:.2f}, p90 {p90:.2f})')
+                time_config(CACHE / 'timing' / cfg / scene / f'run{rnd}', CONFIGS[cfg], scene, force, f'{cfg}/{scene} round {rnd + 1}')
     for scene, _ in TIMING:
         for cfg in ('old', 'full', 'new'):
             d = CACHE / 'timing' / cfg / scene
@@ -792,6 +779,56 @@ def stage_timing(force):
                                      for scene, _ in TIMING} for cfg in ('old', 'new', 'full')}
     TIMING_RESULTS.write_text(json.dumps(results, indent=2) + '\n')
     log(f'timing: wrote {machine_name()} to {TIMING_RESULTS}')
+
+
+def time_config(rd, cfg, scene, force, name=''):
+    """Times the blur with settings `cfg` on `scene` once: the median GPU milliseconds per frame
+    over 400 frames, into rd/total_ms.txt."""
+    env = {**cfg, 'MB_GPU_TIMING': '1', 'MB_TIMING_WINDOW': '400', 'MB_SHOTS': '500', 'MB_SCENE': scene}
+    key = render_key(env)
+    if not force and stamp_ok(rd, key):
+        return
+    shutil.rmtree(rd, ignore_errors=True)
+    run_eval(rd, env)
+    for f in rd.glob('screenshot-*'):
+        f.unlink()
+    text = (rd / 'run.log').read_text(errors='replace')
+    m = re.findall(r'MBTIMING\[final\] pass=total .*?p10=([\d.]+) med=([\d.]+) p90=([\d.]+)', text)
+    if not m:
+        raise RuntimeError(f'no timing in {rd}/run.log')
+    p10, med, p90 = map(float, m[-1])
+    (rd / 'total_ms.txt').write_text(str(med))
+    write_stamp(rd, key)
+    log(f'timing {name}: {med:.2f} ms (p10 {p10:.2f}, p90 {p90:.2f})')
+
+
+# Sample counts: the new filter at its defaults but for `samples`, scored against the same ground
+# truth and timed like the filters above.
+SAMPLE_COUNTS = [4, 8, 16, 32]
+
+
+def sample_cfg(n):
+    return {**CONFIGS['new'], 'MB_SAMPLES': str(n)}
+
+
+def stage_samples(force):
+    for n in SAMPLE_COUNTS:
+        for scene, _, frames, _ in GROUND_TRUTH:
+            score_config(CACHE / 'samples' / f's{n}' / scene, sample_cfg(n), scene, frames, SCORE_RUNS['new'], force, name=f'{n} samples/{scene}')
+    for rnd in range(TIMING_ROUNDS):
+        for scene, _ in TIMING:
+            for n in SAMPLE_COUNTS:
+                time_config(CACHE / 'samples' / f's{n}' / 'timing' / scene / f'run{rnd}', sample_cfg(n), scene, force,
+                            f'{n} samples/{scene} round {rnd + 1}')
+    results = {'error': {}, 'ms': {}}
+    for n in SAMPLE_COUNTS:
+        results['error'][n] = {f'{scene},{f}': statistics.mean(s['rmse'] for s in v)
+                               for scene, *_ in GROUND_TRUTH
+                               for f, v in json.loads((CACHE / 'samples' / f's{n}' / scene / 'scores.json').read_text()).items()}
+        results['ms'][n] = {scene: min(float((CACHE / 'samples' / f's{n}' / 'timing' / scene / f'run{r}' / 'total_ms.txt').read_text())
+                                       for r in range(TIMING_ROUNDS)) for scene, _ in TIMING}
+    (CACHE / 'samples' / 'results.json').write_text(json.dumps(results, indent=2))
+    log('samples: ' + json.dumps(results))
 
 
 def machine_name():
@@ -1154,17 +1191,14 @@ JS = r'''
 '''
 
 
-# Methods and their colors; checked for separation (also under colour blindness) and contrast on
-# the page's background.
-METHODS = [('No blur', '#7f8e9e'), ('Old', '#338ced'), ('New, half res (default)', '#0aac23'), ('New, full res', '#0aac23')]
-# What the charts compare: the old filter and the new one at its defaults.
+# What the charts compare, and their colours: the old filter and the new one at its defaults,
+# checked for separation (also under colour blindness) and contrast on the page's background.
 CHART_METHODS = [('Old', '#338ced'), ('New', '#0aac23')]
 ACCURACY_METHODS = CHART_METHODS + [('New, no velocity history', '#0aac23')]
 # Methods drawn hatched.
-HOLLOW = {'New, full res', 'New, no velocity history'}
+HOLLOW = {'New, no velocity history'}
 
 
-SCENE_COLORS = ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b']
 
 
 def column_bar_chart(rows, methods, caption, unit='', digits=1, label='', axis='', ymax=None):
@@ -1425,7 +1459,7 @@ for(const fig of document.querySelectorAll('figure.chart')){{
     export_site()
 
 
-STAGES = {'render': stage_render, 'shutter': stage_shutter, 'camera': stage_camera, 'gt': stage_gt, 'gtclip': stage_gtclip, 'score': stage_score, 'spin': stage_spin, 'timing': stage_timing,
+STAGES = {'samples': stage_samples, 'render': stage_render, 'shutter': stage_shutter, 'camera': stage_camera, 'gt': stage_gt, 'gtclip': stage_gtclip, 'score': stage_score, 'spin': stage_spin, 'timing': stage_timing,
           'encode': stage_encode, 'html': stage_html}
 
 if __name__ == '__main__':

@@ -980,26 +980,6 @@ fn sample_noise(p: vec2<i32>, screen_size: vec2<i32>) -> vec2<f32> {
     return fract(ign + offsets);
 }
 
-/// How much a sample at `offset` from the center pixel, moving along `direction`, sweeps over the
-/// center: 1 when the center lies within a pixel of the sample's line of motion, or within about
-/// 6° of it, falling to 0 at twice that. The angle allows for curved motion, and for samples taken
-/// along a dominant velocity that points a little away from the object's own: on a turning car,
-/// another part of it sets the neighborhood's velocity a few degrees off the body's. With no
-/// plateau, a mismatch of only a few degrees would discard most of the body's samples ahead of it,
-/// and its blur would stop short at its silhouette.
-fn sweep_coverage(offset: vec2<f32>, direction: vec2<f32>, distance: f32, curvature: f32) -> f32 {
-    // The sample's path bends by `curvature`, so measure from that curve rather than its tangent.
-    let along = dot(offset, direction);
-    var perpendicular = abs(offset.x * direction.y - offset.y * direction.x - 0.5 * curvature * along * along);
-    if abs(curvature) > 1e-4 {
-        // Distance from the circle the sample moves on: `offset` runs from the center pixel to
-        // the sample, and the circle is centered `center` beyond the sample.
-        let center = vec2(-direction.y, direction.x) / curvature;
-        perpendicular = abs(length(offset + center) - 1.0 / abs(curvature));
-    }
-    return saturate(2.0 - perpendicular / (1.0 + 0.1 * distance));
-}
-
 /// The point `distance` pixels (signed) along a path through the pixel that starts out along
 /// `direction` and turns by `curvature` radians per pixel: the arc that a turning object follows,
 /// so that the blur of something spinning follows its circle.

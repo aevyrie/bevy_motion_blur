@@ -251,7 +251,7 @@ impl MotionBlurPipeline {
     }
 }
 
-pub fn init_motion_blur_pipeline(
+pub(crate) fn init_motion_blur_pipeline(
     mut commands: Commands,
     fullscreen_shader: Res<FullscreenShader>,
     asset_server: Res<AssetServer>,
