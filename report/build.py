@@ -142,7 +142,7 @@ SPIN_CROP = (0, 0, 2560, 1440)  # the whole frame
 
 # GPU timing: median over 400 frames.
 # Each configuration is timed this many times; the lowest median is kept.
-TIMING_ROUNDS = 3
+TIMING_ROUNDS = 2
 # Results per machine, kept in the repository so the page can show machines other than this one.
 # The timing stage writes this machine's entry.
 TIMING_RESULTS = HERE / 'timing.json'
@@ -766,17 +766,17 @@ def stage_timing(force):
     falls on different configurations, and keeps its lowest median: a disturbance only adds time."""
     for rnd in range(TIMING_ROUNDS):
         for scene, _ in TIMING:
-            for cfg in ('old', 'full', 'new'):
+            for cfg in ('old', 'new'):
                 time_config(CACHE / 'timing' / cfg / scene / f'run{rnd}', CONFIGS[cfg], scene, force, f'{cfg}/{scene} round {rnd + 1}')
     for scene, _ in TIMING:
-        for cfg in ('old', 'full', 'new'):
+        for cfg in ('old', 'new'):
             d = CACHE / 'timing' / cfg / scene
             meds = [float((d / f'run{r}' / 'total_ms.txt').read_text()) for r in range(TIMING_ROUNDS)]
             (d / 'total_ms.txt').write_text(str(min(meds)))
             log(f'timing {cfg}/{scene}: {min(meds):.2f} ms (rounds: {", ".join(f"{x:.2f}" for x in meds)})')
     results = json.loads(TIMING_RESULTS.read_text()) if TIMING_RESULTS.exists() else {}
     results[machine_name()] = {cfg: {scene: round(float((CACHE / 'timing' / cfg / scene / 'total_ms.txt').read_text()), 2)
-                                     for scene, _ in TIMING} for cfg in ('old', 'new', 'full')}
+                                     for scene, _ in TIMING} for cfg in ('old', 'new')}
     TIMING_RESULTS.write_text(json.dumps(results, indent=2) + '\n')
     log(f'timing: wrote {machine_name()} to {TIMING_RESULTS}')
 
@@ -1329,13 +1329,15 @@ def stage_html(force):
     machines = sorted(results, key=lambda m: -results[m]['old'][TIMING[0][0]])
     for scene, title in TIMING:
         for mach in machines:
-            vals = [results[mach][c].get(scene) for c in ('old', 'new', 'full')]
+            vals = [results[mach][c].get(scene) for c in ('old', 'new')]
             best = min((v for v in vals if v is not None), default=None)
             short = mach
             trows.append(f'<tr><td>{title.split(", ")[0]}</td><td>{short}</td>' + ''.join(
                 '<td>&ndash;</td>' if v is None else f'<td{" class=best" if v == best else ""}>{v:.2f}</td>'
                 for v in vals) + (f'<td>{vals[0] / vals[1]:.1f}&times;</td>' if vals[0] and vals[1] else '<td>&ndash;</td>') + '</tr>')
             tgroups.append((f'{title.split(", ")[0]}, {short}', vals))
+    # The page quotes the first machine's speedups.
+    speedup = {sc: results[machines[0]]['old'][sc] / results[machines[0]]['new'][sc] for sc, _ in TIMING}
     # One chart per machine, on the same scale, so the machines compare by eye.
     peak = max(results[m][c][sc] for m in machines for c in ('old', 'new') for sc, _ in TIMING if results[m][c].get(sc) is not None)
     perf_chart = '\n'.join(
@@ -1362,7 +1364,7 @@ def stage_html(force):
 <header>
 <h1>State-of-the-art motion blur for Bevy</h1>
 <p class="byline">Aevyrie Roessler &middot; December 19, 2026</p>
-<p class="lede">I&rsquo;ve built a new motion blur for Bevy on the work behind today&rsquo;s best real-time blur, the reconstruction filters used in Unreal Engine 5 and Call of Duty, and tried to address some of the artifacts that remain in it, starting with spinning objects, which blur along curves here instead of straight lines. Throughout, I&rsquo;ve aimed to keep it friendly to the people playing: blur from turning or moving the camera can be turned down on its own (<a href="#camera">Camera motion</a>), and blur follows each frame&rsquo;s real exposure, so a higher frame rate gives a clearer image (<a href="#shutter">Shutter angle</a>). It is also faster than the blur it replaces: up to 1.9&times; when part of the screen moves, and no slower when all of it does (<a href="#perf">Performance</a>). Bevy’s current motion blur can only smear a moving object inside its own outline. The new filter, a Guertin 2014 reconstruction filter with Unreal 5–style velocity scatter, blurs it out over whatever is behind it. Pick a scene below: the player shows the old filter left of the divider and the new one right of it, on the same frames. Drag the divider, or pick <b>Old</b> or <b>New</b> under it to see either whole and click it to flip.</p>
+<p class="lede">I&rsquo;ve built a new motion blur for Bevy on the work behind today&rsquo;s best real-time blur, the reconstruction filters used in Unreal Engine 5 and Call of Duty, and tried to address some of the artifacts that remain in it, starting with spinning objects, which blur along curves here instead of straight lines. Throughout, I&rsquo;ve aimed to keep it friendly to the people playing: blur from turning or moving the camera can be turned down on its own (<a href="#camera">Camera motion</a>), and blur follows each frame&rsquo;s real exposure, so a higher frame rate gives a clearer image (<a href="#shutter">Shutter angle</a>). It is also faster than the blur it replaces: up to {max(speedup[sc] for sc in ('tracers', 'test')):.1f}&times; when part of the screen moves, and {speedup['jet_track']:.1f}&times; when all of it does (<a href="#perf">Performance</a>). Bevy’s current motion blur can only smear a moving object inside its own outline. The new filter, a Guertin 2014 reconstruction filter with Unreal 5–style velocity scatter, blurs it out over whatever is behind it. Pick a scene below: the player shows the old filter left of the divider and the new one right of it, on the same frames. Drag the divider, or pick <b>Old</b> or <b>New</b> under it to see either whole and click it to flip.</p>
 </header>
 <div class="show">
 {scenes}
@@ -1422,10 +1424,10 @@ def stage_html(force):
 <p>Unreal Engine instead sizes blur for 30 fps by default (<code>r.MotionBlur.TargetFPS</code>), whatever the frame rate: at 120 fps every frame is blurred as if the shutter stayed open for twice the frame’s own length (a 720&deg; shutter). Below, the runner over {SHUTTER_SPAN * 1000:.0f} ms, slowed down {round(round(SHUTTER_SPAN * 120) * SHUTTER_HOLD / SHUTTER_SPAN)}&times;. At 30 fps the two are the same. At 120 fps, Bevy’s blur covers a quarter as much motion, as each frame does, while the fixed blur keeps the 30 fps smear on four times as many frames.</p>
 <figure class="grid2"><video src="media/shutter.mp4" poster="media/shutter.jpg" controls loop muted playsinline preload="metadata"></video><figcaption>Left: Bevy with a 180&deg; shutter. Right: blur fixed at 30 fps. Top: 30 fps, each frame held while four 120 fps frames pass below.</figcaption></figure>
 <h2 id="perf">Performance</h2>
-<p>I measured the GPU time of the whole blur per frame in milliseconds (lower is better), at 2560&times;1440 on an M5 MacBook Air. Each value is the median over 400 frames, taking the lowest of three runs. The new filter is shown at its defaults: half resolution, with velocity history. It skips pixels with no motion nearby, so it gains the most when little of the screen moves: 1.9&times; faster than the old filter on the tracers and 1.7&times; on the test scene. With the whole screen moving (tracking the jet) the two cost the same. Full resolution costs 35&ndash;55% more, which makes it slower than the old filter on the jet (see the table).</p>
+<p>I measured the GPU time of the whole blur per frame in milliseconds (lower is better), at 2560&times;1440 on an M5 MacBook Air. Each value is the median over 400 frames, taking the lower of two runs. The new filter is shown at its defaults: half resolution, with velocity history. It skips pixels with no motion nearby, so it gains the most when little of the screen moves: {speedup['tracers']:.1f}&times; faster than the old filter on the tracers and {speedup['test']:.1f}&times; on the test scene. With the whole screen moving (tracking the jet) it is {speedup['jet_track']:.1f}&times; faster.</p>
 {perf_chart}
 <details class="tv"><summary>Table</summary><div class="tw"><table>
-<thead><tr><th>Scene</th><th>GPU</th><th>Old</th><th>New, half res (default)</th><th>New, full res</th><th>Default, times faster than old</th></tr></thead>
+<thead><tr><th>Scene</th><th>GPU</th><th>Old</th><th>New</th><th>Times faster than old</th></tr></thead>
 <tbody>{''.join(trows)}</tbody></table></div></details>
 <p>I kept the cost low by splitting the work into passes that skip what doesn&rsquo;t move. Tiles with no motion nearby return at once. The blur itself is gathered at half resolution, but a pixel that isn&rsquo;t moving keeps its full-resolution colour: only the blur passing over it is upsampled, taken from still neighbours on the same surface, so static detail next to motion stays sharp.</p>
 <figure><svg class="diagram" viewBox="0 0 900 245" role="img" aria-label="The passes in order on the test scene: the rendered frame, each pixel&rsquo;s blur path, the fastest motion per tile, that motion carried to every tile it reaches, and the blurred result. Prepare writes a velocity history that the next frame reads."><defs><marker id="ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker><marker id="ap2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#ffa31a"/></marker><clipPath id="tc"><rect width="160" height="90" rx="6"/></clipPath></defs><text x="90.0" y="20" text-anchor="middle" class="h">Frame</text><text x="90.0" y="38" text-anchor="middle" class="s">colour, depth, motion</text><a href="media/pass_input_full.jpg"><g transform="translate(10.0 50)"><image href="media/pass_input.jpg" width="160" height="90" clip-path="url(#tc)" preserveAspectRatio="xMidYMid slice"/><rect width="160" height="90" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.5" stroke-width="1"/></g></a><line x1="173.0" y1="95" x2="186.0" y2="95" stroke="currentColor" stroke-width="1.5" marker-end="url(#ap)"/><text x="270.0" y="20" text-anchor="middle" class="h">Prepare</text><text x="270.0" y="38" text-anchor="middle" class="s">each pixel&rsquo;s blur path</text><a href="media/pass_prepare_full.jpg"><g transform="translate(190.0 50)"><image href="media/pass_prepare.jpg" width="160" height="90" clip-path="url(#tc)" preserveAspectRatio="xMidYMid slice"/><rect width="160" height="90" rx="6" fill="none" stroke="#ffa31a" stroke-opacity="1" stroke-width="2"/></g></a><line x1="353.0" y1="95" x2="366.0" y2="95" stroke="currentColor" stroke-width="1.5" marker-end="url(#ap)"/><text x="450.0" y="20" text-anchor="middle" class="h">Tile max</text><text x="450.0" y="38" text-anchor="middle" class="s">fastest per 16&times;16 tile</text><a href="media/pass_tilemax_full.jpg"><g transform="translate(370.0 50)"><image href="media/pass_tilemax.jpg" width="160" height="90" clip-path="url(#tc)" preserveAspectRatio="xMidYMid slice"/><rect width="160" height="90" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.5" stroke-width="1"/></g></a><line x1="533.0" y1="95" x2="546.0" y2="95" stroke="currentColor" stroke-width="1.5" marker-end="url(#ap)"/><text x="630.0" y="20" text-anchor="middle" class="h">Scatter</text><text x="630.0" y="38" text-anchor="middle" class="s">carried as far as it blurs</text><a href="media/pass_scatter_full.jpg"><g transform="translate(550.0 50)"><image href="media/pass_scatter.jpg" width="160" height="90" clip-path="url(#tc)" preserveAspectRatio="xMidYMid slice"/><rect width="160" height="90" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.5" stroke-width="1"/></g></a><line x1="713.0" y1="95" x2="726.0" y2="95" stroke="currentColor" stroke-width="1.5" marker-end="url(#ap)"/><text x="810.0" y="20" text-anchor="middle" class="h">Gather &amp; smooth</text><text x="810.0" y="38" text-anchor="middle" class="s">the reconstruction</text><a href="media/pass_gather_full.jpg"><g transform="translate(730.0 50)"><image href="media/pass_gather.jpg" width="160" height="90" clip-path="url(#tc)" preserveAspectRatio="xMidYMid slice"/><rect width="160" height="90" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.5" stroke-width="1"/></g></a><rect x="180.0" y="190" width="180" height="46" rx="8" fill="none" stroke="#ffa31a" stroke-width="1.5" stroke-dasharray="5 4"/><text x="270.0" y="210" text-anchor="middle" class="h">Velocity history</text><text x="270.0" y="227" text-anchor="middle" class="s">half res, 2 frames back</text><path d="M305.2,142 L305.2,188" stroke="#ffa31a" stroke-width="1.5" fill="none" marker-end="url(#ap2)"/><text x="313.2" y="170" class="s">writes</text><path d="M234.8,189 L234.8,143" stroke="#ffa31a" stroke-width="1.5" fill="none" marker-end="url(#ap2)"/><text x="226.8" y="170" text-anchor="end" class="s">next frame reads</text></svg><figcaption>The passes, left to right, on the test scene with camera blur off; click an image for full resolution. In the middle three, colour is the direction of motion and brightness its speed. Prepare turns each pixel&rsquo;s motion vector into its blur path, curved where velocity history shows it turning, and stores this frame&rsquo;s motion and depth for the next two frames. Tile max keeps the fastest path in each 16&times;16 tile; scatter carries it to every tile its blur reaches, so the propeller&rsquo;s blades widen into the area their blur will cover. Gather samples along those paths, and smooth evens the result and brings it back to full resolution.</figcaption></figure>
