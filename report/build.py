@@ -35,10 +35,11 @@ CONFIGS = {
     'nohist': {'MB_IMPL': 'new', 'MB_HALFRES': '1'},
 }
 
-# The showcase: every clip at the plugin's defaults, 60 fps with a 180 degree shutter. Scene time
+# The showcase: every clip at 60 fps with a 360 degree shutter, open the whole frame, for more blur
+# than the plugin's default 180 degrees. Scene time
 # runs at 60 eval frames per second times MB_TIMESCALE, so a time scale of 1 is real time at 60 fps.
 CLIP_FPS = 60
-CLIP_ENV = {'MB_TIMESCALE': str(60 / CLIP_FPS), 'MB_SHUTTER': '0.5', 'MB_MSAA': '1', 'MB_SPARSE': '1'}
+CLIP_ENV = {'MB_TIMESCALE': str(60 / CLIP_FPS), 'MB_SHUTTER': '1.0', 'MB_MSAA': '1', 'MB_SPARSE': '1'}
 CLIP_SHUTTER_DEG = round(float(CLIP_ENV['MB_SHUTTER']) * 360)
 # The motion graphics clip's quadrant disc peaks at 6480 degrees a second (see the eval).
 QUAD_PEAK_DEG = round(6480 / CLIP_FPS)
@@ -166,7 +167,7 @@ _inputs = None
 # to any scene. Bump a scene's entry when its code in the eval changes, and EVAL_EPOCH when code
 # every scene shares does (capture, clock, lighting, the camera).
 EVAL_EPOCH = 1
-SCENE_EPOCH = {'motion': 5, 'wheel': 3, 'test': 4, 'disc': 2, 'run': 2, 'car_turn': 2}
+SCENE_EPOCH = {'motion': 5, 'wheel': 4, 'test': 4, 'disc': 2, 'run': 3, 'car_turn': 3}
 
 
 def render_key(env):
@@ -195,24 +196,29 @@ def write_stamp(d, key):
     (d / '.stamp').write_text(key)
 
 
-def run_eval(d, env, last_file=None, timeout=900):
+def run_eval(d, env, last_file=None, stall=300):
     """Runs the eval headless in `d`. It queues for the machine's GPU itself (gpuq): it compiles
     and loads outside the queue, then renders in shared slots, or exclusive ones for timing
     (`MB_GPU_TIMING`). It exits by itself once its last shot is on disk; with `last_file`, a
-    watchdog stops it if it is still running 15 s after that file last changed."""
+    watchdog stops it if it is still running 15 s after that file last changed. It is killed if
+    nothing new lands in `d` for `stall` seconds."""
     d.mkdir(parents=True, exist_ok=True)
     full_env = {**os.environ, 'MB_HEADLESS': '1', 'BEVY_ASSET_ROOT': str(CRATE), **env}
     with open(d / 'run.log', 'w') as logf:
         p = subprocess.Popen(['nice', '-n', '15', str(EVAL)], cwd=d, env=full_env, stdout=logf, stderr=subprocess.STDOUT)
-        t0 = time.time()
+        last = time.monotonic()  # stops while the machine sleeps
+        seen = 0
         while p.poll() is None:
             if last_file and (d / last_file).exists() and time.time() - (d / last_file).stat().st_mtime > 15:
                 log(f'eval in {d} still running 15 s after its last shot: stopping it')
                 p.terminate()
                 break
-            if time.time() - t0 > timeout:
+            n = sum(1 for _ in d.iterdir())
+            if n != seen:
+                seen, last = n, time.monotonic()
+            elif time.monotonic() - last > stall:
                 p.kill()
-                raise RuntimeError(f'eval timed out in {d}')
+                raise RuntimeError(f'eval made no progress for {stall} s in {d}')
             time.sleep(0.1)
         p.wait()
 
@@ -392,7 +398,10 @@ def stage_gt(force):
 # The motion clip again, against its ground truth: every frame rendered without blur at GTCLIP_SUBFRAMES
 # instants across the shutter, averaged in HDR. Both are kept at half resolution to bound the cache.
 GTCLIP_SCENE = 'motion'
-GTCLIP_SUBFRAMES = 16  # enough for a 180 degree shutter: half the motion of a 360 one
+GTCLIP_SUBFRAMES = 16
+# The clip against ground truth keeps a 180 degree shutter, the plugin's default, whatever the
+# showcase uses: the new filter and the truth only need to agree with each other.
+GTCLIP_SHUTTER = 0.5
 # Where the `motion` scene puts the propeller: its orthographic view is 16 units wide, and the
 # hub sits 0.6 units above the middle. The blades reach 1.9 units out.
 MOTION_VIEW_WIDTH = 16.0
@@ -428,19 +437,27 @@ def stage_gtclip(force):
     base = gtclip_env(a, b)
     n = b - a + 1
     work = d / 'work'
-    gt_key = json.dumps([base, GTCLIP_SUBFRAMES, float(CLIP_ENV['MB_SHUTTER'])], sort_keys=True) + f' e{EVAL_EPOCH} s{SCENE_EPOCH.get(GTCLIP_SCENE, 1)}'
+    gt_key = json.dumps([base, GTCLIP_SUBFRAMES, GTCLIP_SHUTTER, 'accum'], sort_keys=True) + f' e{EVAL_EPOCH} s{SCENE_EPOCH.get(GTCLIP_SCENE, 1)}'
     gt_stamp = d / 'gt.stamp'
     if force or not (gt_stamp.exists() and gt_stamp.read_text() == gt_key):
         t0 = time.time()
+        # One run of the scene, M eval frames to each clip frame at 1/M of the time scale, with the
+        # eval averaging the N of each M inside the open shutter: frame M*f + j shows clip frame f
+        # at (j + 0.5) / M - 0.5 of a frame from its middle. The offset puts the anchor, the run's
+        # middle frame, at the clip's own (see `Clock::t` in the eval).
+        N = GTCLIP_SUBFRAMES
+        M = round(N / GTCLIP_SHUTTER)
+        s = float(base['MB_TIMESCALE'])
+        anchor, anchor_m = (a + b) / 2, (a * M + (b + 1) * M - 1) / 2
+        env = {**base, 'MB_OFF': '1', 'MB_SHOTS': f'{a * M}-{(b + 1) * M - 1}', 'MB_TIMESCALE': str(s / M),
+               'MB_TIME_OFFSET': str((anchor - anchor_m) * M / s), 'MB_ACCUM': str(N), 'MB_ACCUM_STRIDE': str(M)}
+        render_run(work, env, a, b)
         acc = None
-        for k in range(GTCLIP_SUBFRAMES):
-            offset = ((k + 0.5) / GTCLIP_SUBFRAMES - 0.5) * float(CLIP_ENV['MB_SHUTTER'])
-            render_run(work, {**base, 'MB_OFF': '1', 'MB_TIME_OFFSET': str(offset)}, a, b)
-            for i, f in enumerate(range(a, b + 1)):
-                frame = half_res(load_hdr16(work / f'screenshot-f{f:03d}.hdr16')) / GTCLIP_SUBFRAMES
-                if acc is None:
-                    acc = np.lib.format.open_memmap(d / 'gt.npy', 'w+', np.float32, (n,) + frame.shape)
-                acc[i] += frame
+        for i, f in enumerate(range(a, b + 1)):
+            frame = half_res(load_hdr16(work / f'screenshot-f{f:03d}.hdr16'))
+            if acc is None:
+                acc = np.lib.format.open_memmap(d / 'gt.npy', 'w+', np.float32, (n,) + frame.shape)
+            acc[i] = frame
         acc.flush()
         shutil.rmtree(work, ignore_errors=True)
         gt_stamp.write_text(gt_key)
@@ -448,7 +465,7 @@ def stage_gtclip(force):
     # The new filter through the same HDR capture, with bloom off like the ground truth: at its
     # defaults, and without velocity history.
     for name, cfg in (('new', CLIP_NEW), ('nohist', CONFIGS['nohist'])):
-        env = {**base, **cfg, 'MB_SHUTTER': CLIP_ENV['MB_SHUTTER']}
+        env = {**base, **cfg, 'MB_SHUTTER': str(GTCLIP_SHUTTER)}
         key = render_key(env)
         stamp = d / f'{name}.stamp'
         if not force and stamp.exists() and stamp.read_text() == key:
@@ -469,29 +486,14 @@ def stage_gtclip(force):
     new = np.load(d / 'new.npy', mmap_mode='r')
     media = OUT / 'media'
     media.mkdir(parents=True, exist_ok=True)
-    # Two videos, ground truth and new, for a split player like the one at the top of the page.
+    # Ground truth stacked over new, for a split player like the one at the top of the page.
     repeat = LOOP_REPEAT.get(GTCLIP_SCENE, 1)
-    for side, frames in (('gt', gt), ('new', new)):
-        out = media / f'gtclip_{side}.mp4'
-        key = file_hash(d / f'{side}.stamp') + f'x{repeat}'
-        estamp = CACHE / 'encode' / f'gtclip_{side}.stamp'
-        if not force and out.exists() and estamp.exists() and estamp.read_text() == key:
-            continue
-        tmp = CACHE / 'encode' / f'gtclip_{side}'
-        shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True)
-        for i in range(n):
-            im = Image.fromarray(display(np.asarray(frames[i])))
-            for k in range(repeat):
-                im.save(tmp / f'{k * n + i:04d}.png')
-            if i == 0:
-                im.save(media / f'gtclip_{side}.jpg', quality=85)
-        subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-framerate', str(CLIP_FPS), '-i', str(tmp / '%04d.png'),
-                        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '20', '-preset', 'slow',
-                        '-movflags', '+faststart', '-an', str(out)], check=True)
-        shutil.rmtree(tmp)
+    key = file_hash(d / 'gt.stamp') + file_hash(d / 'new.stamp') + f'x{repeat}'
+    estamp = CACHE / 'encode' / 'gtclip_ab.stamp'
+    if force or not ((media / 'gtclip_ab.mp4').exists() and estamp.exists() and estamp.read_text() == key):
+        img = lambda x: Image.fromarray(display(np.asarray(x)))
+        encode_stacked(lambda i: (img(gt[i]), img(new[i])), n, 'gtclip', 20, repeat)
         estamp.write_text(key)
-        log(f'encode gtclip_{side}: {out.stat().st_size // 1024} KiB')
 
 
 def propeller_profiles():
@@ -803,39 +805,62 @@ def machine_name():
         return platform.processor() or platform.machine()
 
 
+def encode_stacked(frames, n, name, crf, repeat=1):
+    """Encodes pairs of images, `frames(i)` giving frame i's (top, bottom), as one video of the
+    two stacked, media/<name>_ab.mp4, with its first frame as media/<name>_ab.jpg. The page's
+    player shows the halves side by side, which keeps them on the same frame. Frames go to the
+    encoder raw, and a clip shown `repeat` times over is encoded once and repeated in the file."""
+    media = OUT / 'media'
+    out = media / f'{name}_ab.mp4'
+    once = out if repeat == 1 else CACHE / 'encode' / f'{name}_once.mp4'
+    once.parent.mkdir(parents=True, exist_ok=True)
+    p = None
+    for i in range(n):
+        top, bottom = frames(i)
+        im = Image.new('RGB', (top.width, top.height * 2))
+        im.paste(top, (0, 0))
+        im.paste(bottom, (0, top.height))
+        if p is None:
+            im.save(media / f'{name}_ab.jpg', quality=82)
+            p = subprocess.Popen([FFMPEG, '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24',
+                                  '-s', f'{im.width}x{im.height}', '-framerate', str(CLIP_FPS), '-i', '-',
+                                  '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', str(crf), '-preset', 'medium',
+                                  '-movflags', '+faststart', '-an', str(once)], stdin=subprocess.PIPE)
+        p.stdin.write(im.tobytes())
+    p.stdin.close()
+    if p.wait():
+        raise RuntimeError(f'encoding {name} failed')
+    if repeat > 1:
+        subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-stream_loop', str(repeat - 1), '-i', str(once),
+                        '-c', 'copy', '-movflags', '+faststart', str(out)], check=True)
+        once.unlink()
+    log(f'encode {name}_ab: {out.stat().st_size // 1024} KiB')
+
+
 def stage_encode(force):
-    """Two videos per scene, old and new, which the page plays together: the browser presents
-    every frame itself, so playback holds the display rate."""
+    """One video per scene, old stacked over new, which the page plays side by side: the browser
+    presents every frame itself, so playback holds the display rate."""
     media = OUT / 'media'
     media.mkdir(parents=True, exist_ok=True)
     W, H = 1600, 900
     for cid, _, a, b, *_ in SHOWCASE:
         a, b = clip_frames(a, b)
-        for cfg in ('old', 'new'):
-            out = media / f'{cid}_{cfg}.mp4'
-            # Keyed on the frames themselves: a rebuilt eval that renders a clip the same, as any
-            # change to another scene does, leaves its video alone.
-            key = frames_hash(CACHE / 'frames' / cfg / cid, a, b) + f'{W}x{H}crf22x{LOOP_REPEAT.get(cid, 1)}' + ('label1' if cid in CLIP_LABELS else '')
-            stamp = CACHE / 'encode' / f'{cid}_{cfg}.stamp'
-            if not force and out.exists() and stamp.exists() and stamp.read_text() == key:
-                continue
-            tmp = CACHE / 'encode' / f'{cid}_{cfg}'
-            shutil.rmtree(tmp, ignore_errors=True)
-            tmp.mkdir(parents=True)
-            for i, f in enumerate(range(a, b + 1)):
-                im = Image.open(CACHE / 'frames' / cfg / cid / f'screenshot-f{f:03d}.png').convert('RGB').resize((W, H), Image.LANCZOS)
-                if cid in CLIP_LABELS:
-                    stamp_label(im, CLIP_LABELS[cid](f, a, b))
-                for k in range(LOOP_REPEAT.get(cid, 1)):
-                    im.save(tmp / f'{k * (b - a + 1) + i:04d}.png')
-                if i == 0:
-                    im.save(media / f'{cid}_{cfg}.jpg', quality=82)
-            subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-framerate', str(CLIP_FPS), '-i', str(tmp / '%04d.png'),
-                            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '22', '-preset', 'slow',
-                            '-movflags', '+faststart', '-an', str(out)], check=True)
-            shutil.rmtree(tmp)
-            stamp.write_text(key)
-            log(f'encode {cid}_{cfg}: {out.stat().st_size // 1024} KiB')
+        # Keyed on the frames themselves: a rebuilt eval that renders a clip the same, as any
+        # change to another scene does, leaves its video alone.
+        key = ''.join(frames_hash(CACHE / 'frames' / cfg / cid, a, b) for cfg in ('old', 'new')) + f'{W}x{H}crf22x{LOOP_REPEAT.get(cid, 1)}' + ('label1' if cid in CLIP_LABELS else '')
+        stamp = CACHE / 'encode' / f'{cid}_ab.stamp'
+        if not force and (media / f'{cid}_ab.mp4').exists() and stamp.exists() and stamp.read_text() == key:
+            continue
+
+        def frame(cfg, f):
+            im = Image.open(CACHE / 'frames' / cfg / cid / f'screenshot-f{f:03d}.png').convert('RGB').resize((W, H), Image.LANCZOS)
+            if cid in CLIP_LABELS:
+                stamp_label(im, CLIP_LABELS[cid](f, a, b))
+            return im
+        # The new side's first frame alone is the scene picker's thumbnail.
+        frame('new', a).save(media / f'{cid}_new.jpg', quality=82)
+        encode_stacked(lambda i: (frame('old', a + i), frame('new', a + i)), b - a + 1, cid, 22, LOOP_REPEAT.get(cid, 1))
+        stamp.write_text(key)
 
 
 def stamp_label(im, text):
@@ -970,8 +995,9 @@ details.tv summary{cursor:pointer;color:var(--mute);font-size:14px}
  .scene.hero .txt{width:min(100%,max(720px,calc((100svh - 330px) * 16 / 9)));margin:0 auto 14px}
 }
 .stage{position:relative;aspect-ratio:16/9;overflow:hidden;background:#000;cursor:pointer}
-.stage video{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none}
-.stage .vn{clip-path:inset(0 0 0 var(--cut,50%))}.stage.new .vn{clip-path:none}.stage.old .vn{visibility:hidden}
+.stage video{position:absolute;left:0;top:0;width:100%;height:200%;display:block;pointer-events:none}
+.stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none;clip-path:inset(0 0 0 var(--cut,50%))}
+.stage.new canvas{clip-path:none}.stage.old canvas{visibility:hidden}
 .badge{position:absolute;top:14px;padding:6px 16px;border-radius:8px;font:800 clamp(13px,1.6vw,20px)/1.2 system-ui,sans-serif;letter-spacing:.06em;text-transform:uppercase;pointer-events:none;box-shadow:0 2px 10px rgba(0,0,0,.45)}
 .badge.bt{left:14px;background:rgba(20,22,26,.82);color:#e9eef3;text-transform:none;letter-spacing:0}
 .badge.bo{left:14px;background:rgba(20,22,26,.82);color:#d8dde3}.badge.bn{right:14px;background:#ff5b4c;color:#fff}
@@ -1020,18 +1046,24 @@ JS = r'''
   // are still on the same frame.
   const clips=[...document.querySelectorAll('.scene')].filter(sc=>sc.querySelector('.stage')).map(sc=>{
     const st=sc.querySelector('.stage'),ctl=sc.querySelector('.ctl');
-    return {st,ctl,v:st.querySelector('.vo'),f:st.querySelector('.vn'),dv:st.querySelector('.divider'),
+    return {st,ctl,v:st.querySelector('.vab'),cv:st.querySelector('canvas'),dv:st.querySelector('.divider'),
       pp:ctl.querySelector('.pp'),scrub:ctl.querySelector('.scrub'),fr:ctl.querySelector('.fr'),rate:ctl.querySelector('.rate'),
       ab:[...ctl.querySelectorAll('[data-show]')],x:0.5,show:'split',paused:false,visible:false,fps:+st.dataset.fps||60,period:+st.dataset.period||0};});
-  const both=c=>[c.v,c.f];
+  const both=c=>[c.v];
+  // The right side: the bottom half of the frame the video is presenting, or of its poster
+  // until it has one.
+  const draw=c=>{const v=c.v,ready=v.readyState>=2,src=ready?v:c.po,W=ready?v.videoWidth:c.po.naturalWidth,H=(ready?v.videoHeight:c.po.naturalHeight)/2;
+    if(!W||!H)return;if(c.cv.width!==W||c.cv.height!==H){c.cv.width=W;c.cv.height=H;}
+    c.cv.getContext('2d').drawImage(src,0,H,W,H,0,0,W,H);};
+  const poster=c=>{c.po=new Image();c.po.onload=()=>draw(c);c.po.src=c.v.poster;};
   // A clip stored several times over counts frames within one period.
   const frames=c=>c.period||Math.round((c.v.duration||0)*c.fps);
   const frameOf=c=>{const f=Math.floor(c.v.currentTime*c.fps+1e-3);return c.period?f%c.period:f;};
   const ui=c=>{const n=frames(c);if(n>0){const f=Math.min(frameOf(c),n-1);c.scrub.max=n-1;c.scrub.value=f;c.fr.textContent=(f+1)+'/'+n;}};
   const place=c=>{c.st.style.setProperty('--cut',(c.x*100)+'%');c.dv.style.left=(c.x*100)+'%';};
   const apply=c=>{const r=+c.rate.value;both(c).forEach(v=>{v.defaultPlaybackRate=r;v.playbackRate=r;});
-    if(!c.paused&&c.visible){c.f.currentTime=c.v.currentTime;both(c).forEach(v=>v.play().catch(()=>{}));}
-    else{both(c).forEach(v=>v.pause());c.f.currentTime=c.v.currentTime;}
+    if(!c.paused&&c.visible)c.v.play().catch(()=>{});
+    else{c.v.pause();if(c.v.readyState>=1&&c.paused)seek(c,frameOf(c));}
     c.pp.textContent=c.paused?'▶':'❚❚';c.pp.setAttribute('aria-label',c.paused?'Play':'Pause');};
   const setPaused=(c,p)=>{c.paused=p;apply(c);};
   const seek=(c,f)=>{const n=frames(c);if(!(n>0))return;f=((f%n)+n)%n;both(c).forEach(v=>v.currentTime=(f+0.5)/c.fps);ui(c);};
@@ -1040,13 +1072,6 @@ JS = r'''
   const setShow=(c,s)=>{c.show=s;c.st.classList.remove('split','old','new');c.st.classList.add(s);
     c.ab.forEach(b=>b.setAttribute('aria-pressed',b.dataset.show===s));};
   const flip=c=>setShow(c,c.show==='old'?'new':'old');
-  // Keeps the new video on the old one's frame, across a loop too. A small drift is taken up by
-  // running the new one a few percent fast or slow, which shows no jump; only one of more than
-  // three frames moves it back in line at once.
-  const sync=c=>{const r=+c.rate.value;if(c.v.paused||c.f.seeking||c.v.seeking){c.f.playbackRate=r;return;}
-    const D=c.v.duration;if(!D)return;let d=c.f.currentTime-c.v.currentTime;d-=D*Math.round(d/D);
-    if(Math.abs(d)>3/c.fps){c.f.currentTime=c.v.currentTime;c.f.playbackRate=r;return;}
-    c.f.playbackRate=Math.abs(d)<0.25/c.fps?r:r*(1-Math.max(-0.1,Math.min(0.1,d*4)));};
   // Only one player runs at a time: the clip or frame-rate row nearest the middle of the window.
   // Several high-resolution 60 fps videos decoding at once stutter; the rest hold their frame.
   let focused;
@@ -1060,11 +1085,13 @@ JS = r'''
   addEventListener('scroll',queue,{passive:true});addEventListener('resize',queue);queue();
   const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
   clips.forEach(c=>{
-    c.paused=reduce;place(c);
+    c.paused=reduce;place(c);poster(c);
     ['loadedmetadata','seeked'].forEach(e=>c.v.addEventListener(e,()=>ui(c)));
-    c.v.addEventListener('timeupdate',()=>{ui(c);sync(c);});
-    const tick=()=>{ui(c);sync(c);c.v.requestVideoFrameCallback(tick);};
-    if(c.v.requestVideoFrameCallback)c.v.requestVideoFrameCallback(tick);else setInterval(()=>sync(c),250);
+    ['loadeddata','seeked'].forEach(e=>c.v.addEventListener(e,()=>draw(c)));
+    c.v.addEventListener('timeupdate',()=>ui(c));
+    // Drawn as each frame is presented, so the two halves change together.
+    if(c.v.requestVideoFrameCallback){const tick=()=>{draw(c);ui(c);c.v.requestVideoFrameCallback(tick);};c.v.requestVideoFrameCallback(tick);}
+    else{const loop=()=>{if(!c.v.paused)draw(c);requestAnimationFrame(loop);};requestAnimationFrame(loop);}
     c.pp.addEventListener('click',()=>setPaused(c,!c.paused));
     c.ctl.querySelector('.sb').addEventListener('click',()=>step(c,-1));
     c.ctl.querySelector('.sf').addEventListener('click',()=>step(c,1));
@@ -1106,8 +1133,7 @@ JS = r'''
       pl.querySelector('h3').textContent=s.title;pl.querySelector('.txt p').textContent=s.cap;
       c.st.setAttribute('aria-label',s.title+': old filter on the left, new on the right; Split, Old and New below change the view');
       c.period=s.period||0;
-      c.v.poster='media/'+s.id+'_old.jpg';c.f.poster='media/'+s.id+'_new.jpg';
-      c.v.src='media/'+s.id+'_old.mp4';c.f.src='media/'+s.id+'_new.mp4';
+      c.v.poster='media/'+s.id+'_ab.jpg';c.v.src='media/'+s.id+'_ab.mp4';poster(c);
       apply(c);ui(c);};
     tabs.forEach((b,k)=>b.addEventListener('click',()=>pick(k)));
     // Links elsewhere on the page can open a scene in the player.
@@ -1181,12 +1207,15 @@ def html_attr(s):
 
 
 def player_markup(cid, title, period, left='Old', right='New', left_name='old filter', right_name='new',
-                  left_src=None, right_src=None):
-    """The split player: two videos, the right one cut off at a divider that can be dragged."""
+                  left_src=None, right_src=None, ab_src=None):
+    """The split player. Both sides are one video, the left side stacked over the right, so they
+    can't drift apart: the video shows its top half, and a canvas over it, cut off at a divider
+    that can be dragged, draws the bottom half of each frame as the browser presents it."""
     left_src = left_src or f'{cid}_old'
     right_src = right_src or f'{cid}_new'
+    ab_src = ab_src or f'{cid}_ab'
     period_attr = f' data-period="{period}"' if period else ''
-    return f'''<div class="media"><div class="stage split"{period_attr} role="img" aria-label="{title}: {left_name} on the left, {right_name} on the right; Split, {left} and {right} below change the view"><video class="vo" src="media/{left_src}.mp4" poster="media/{left_src}.jpg" muted loop playsinline preload="auto"></video><video class="vn" src="media/{right_src}.mp4" poster="media/{right_src}.jpg" muted loop playsinline preload="auto"></video><i class="divider"></i><span class="badge bo">{left}</span><span class="badge bn">{right}</span></div>
+    return f'''<div class="media"><div class="stage split"{period_attr} role="img" aria-label="{title}: {left_name} on the left, {right_name} on the right; Split, {left} and {right} below change the view"><video class="vab" src="media/{ab_src}.mp4" poster="media/{ab_src}.jpg" muted loop playsinline preload="auto"></video><canvas></canvas><i class="divider"></i><span class="badge bo">{left}</span><span class="badge bn">{right}</span></div>
 <div class="ctl" role="group" aria-label="Playback"><button type="button" class="pp" aria-label="Pause">❚❚</button><button type="button" class="sb" aria-label="Back one frame">⏮</button><button type="button" class="sf" aria-label="Forward one frame">⏭</button><input type="range" class="scrub" min="0" max="0" step="1" value="0" aria-label="Frame"><span class="fr">0/0</span><select class="rate" aria-label="Speed"><option value="0.125">⅛×</option><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option></select><i class="sep"></i><span class="ab" role="group" aria-label="Filter shown"><button type="button" data-show="split" aria-pressed="true">Split</button><button type="button" data-show="old" aria-pressed="false">{left}</button><button type="button" data-show="new" aria-pressed="false">{right}</button></span></div></div></div>'''
 
 
@@ -1198,9 +1227,9 @@ def export_site():
     (site / 'media').mkdir(parents=True)
     (site / 'index.html').write_text(page)
     refs = set(re.findall(r'media/[\w./-]+', page))
-    # The player builds each clip's paths in script: media/<id>_old.mp4 and so on.
+    # The player builds each clip's paths in script: media/<id>_ab.mp4 and its poster.
     for sid, *_ in SHOWCASE:
-        refs |= {f'media/{sid}_{side}.{ext}' for side in ('old', 'new') for ext in ('mp4', 'jpg')}
+        refs |= {f'media/{sid}_ab.{ext}' for ext in ('mp4', 'jpg')}
     for ref in sorted(refs):
         shutil.copy2(OUT / ref, site / ref)
     log(f'site: {len(list((site / "media").iterdir()))} media files')
@@ -1297,7 +1326,7 @@ def stage_html(force):
 </div>
 <nav><div class="scroll"><a href="#outline">Reconstruction</a><a href="#accuracy">Error</a><a href="#spin">Spinning wheels</a><a href="#camera">Camera motion</a><a href="#shutter">Shutter angle</a><a href="#perf">Performance</a><a href="#limits">Limits</a></div></nav>
 <section>
-<p>I rendered every clip at the plugin&rsquo;s defaults, {CLIP_FPS} fps with a {CLIP_SHUTTER_DEG}&deg; shutter, open for {"half" if CLIP_SHUTTER_DEG == 180 else "part"} of each frame, and they play at real speed, at 2560&times;1440 with MSAA and no TAA. The new filter runs at its defaults: 8 samples, half resolution and velocity history (introduced <a href="#spin">below</a>). Keys act on the player: <b>s</b> for split, <b>o</b>/<b>n</b> or <b>f</b> to flip, space to pause, &larr; &rarr; to step a frame, [ ] for speed.</p>
+<p>I rendered every clip at {CLIP_FPS} fps with a {CLIP_SHUTTER_DEG}&deg; shutter, open for the whole of each frame so the blur is easy to see (the plugin defaults to 180&deg;), and they play at real speed, at 2560&times;1440 with MSAA and no TAA. The new filter runs at its defaults: 8 samples, half resolution and velocity history (introduced <a href="#spin">below</a>). Keys act on the player: <b>s</b> for split, <b>o</b>/<b>n</b> or <b>f</b> to flip, space to pause, &larr; &rarr; to step a frame, [ ] for speed.</p>
 <h2 id="outline">Blur that leaves the outline</h2>
 <p>Post-process motion blur is a gather: each pixel averages samples taken from the rendered frame. Bevy&rsquo;s current filter, which I wrote inspired by GPU Gems 3 (with its own handling of depth between samples), has each pixel sample along its own motion. A background pixel has none, so it never picks up an object passing over it, and the blur stays inside the object&rsquo;s outline. The new filter I&rsquo;ve written is a reconstruction filter: each pixel also samples along the fastest motion near it, and keeps the samples whose motion carries them over the pixel while the shutter is open. That rebuilds what the pixel would have seen, background included.</p>
 <figure><svg class="diagram" style="max-width:820px;margin:0 auto" viewBox="0 0 720 230" role="img" aria-label="A background pixel beside a moving object: the old filter samples only the pixel&rsquo;s own motion and misses the object; the new filter samples along the nearby object&rsquo;s motion and picks it up."><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs><text x="170" y="22" text-anchor="middle" class="h">Per-pixel (old)</text><rect x="40" y="70" width="150" height="50" rx="4" class="streak"/><rect x="90" y="70" width="50" height="50" rx="4" fill="currentColor" opacity=".85"/><line x1="100" y1="145" x2="150" y2="145" stroke="currentColor" stroke-width="2" marker-end="url(#ah)"/><text x="125" y="165" text-anchor="middle" class="s">object motion</text><rect x="169" y="89" width="12" height="12" fill="none" stroke="#ffa31a" stroke-width="2.5"/><text x="175" y="60" text-anchor="middle" class="s">pixel</text><text x="170" y="200" text-anchor="middle" class="s">samples along its own motion: none,</text><text x="170" y="217" text-anchor="middle" class="s">so it never picks up the object</text><text x="540" y="22" text-anchor="middle" class="h">Reconstruction (new)</text><rect x="410" y="70" width="150" height="50" rx="4" class="streak"/><rect x="460" y="70" width="50" height="50" rx="4" fill="currentColor" opacity=".85"/><line x1="470" y1="145" x2="520" y2="145" stroke="currentColor" stroke-width="2" marker-end="url(#ah)"/><text x="495" y="165" text-anchor="middle" class="s">object motion</text><rect x="539" y="89" width="12" height="12" fill="none" stroke="#ffa31a" stroke-width="2.5"/><text x="545" y="60" text-anchor="middle" class="s">pixel</text><circle cx="457" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="479" cy="95" r="4" fill="#ffa31a" stroke="#ffa31a" stroke-width="1.5"/><circle cx="501" cy="95" r="4" fill="#ffa31a" stroke="#ffa31a" stroke-width="1.5"/><circle cx="523" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="545" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="567" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="589" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="611" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><circle cx="633" cy="95" r="4" fill="none" stroke="#ffa31a" stroke-width="1.5"/><text x="540" y="200" text-anchor="middle" class="s">samples along the fastest motion nearby;</text><text x="540" y="217" text-anchor="middle" class="s">those whose motion crosses the pixel count</text></svg><figcaption>A still background pixel just ahead of a moving object. Its own motion is zero, so the old filter leaves it as it was and the blur stops at the object&rsquo;s outline. The new filter samples along the fastest motion in the pixel&rsquo;s neighbourhood and keeps the samples (filled) whose motion carries them over the pixel during the shutter.</figcaption></figure>
@@ -1334,7 +1363,7 @@ def stage_html(force):
 <p>The <a href="#player" data-scene="wheel">spinning wheels</a> clip at the top shows the same on a car: its wheels spin up from still to {WHEEL_TOP_DEG}&deg; a frame over 4 s, with the speed in the corner of each frame, so you can find where each filter gives out.</p>
 <h3 id="gtclip">In motion, against ground truth</h3>
 <p>The motion graphics clip again, with its ground truth beside it: each frame rendered without blur at {GTCLIP_SUBFRAMES} instants across the {CLIP_SHUTTER_DEG}&deg; shutter and averaged in HDR, with bloom off in both. The quadrant disc spins up to {QUAD_PEAK_DEG}&deg; a frame and back down twice in the loop. Velocity history fits each point&rsquo;s turn from its last three positions, so the disc blurs along its circles at every speed. Without it, each point blurs along the straight line between where it was and where it is, which cuts across the disc more and more as it spins faster.</p>
-<div class="scene hero gtplayer"><div class="media">{player_markup("gtclip", "Motion graphics against ground truth", gt_period, left="Truth", right="New", left_name="ground truth", right_name="new filter", left_src="gtclip_gt", right_src="gtclip_new")}</div><p class="cap">Left of the divider: ground truth. Right: the new filter.</p></div>
+<div class="scene hero gtplayer"><div class="media">{player_markup("gtclip", "Motion graphics against ground truth", gt_period, left="Truth", right="New", left_name="ground truth", right_name="new filter", ab_src="gtclip_ab")}</div><p class="cap">Left of the divider: ground truth. Right: the new filter. Both with a {round(GTCLIP_SHUTTER * 360)}&deg; shutter, the plugin&rsquo;s default.</p></div>
 {gtclip_error_chart('Error (RMSE, 0&ndash;255) from the ground truth for every frame of the clip. Error without velocity history peaks while the disc spins fastest.')[0]}
 {profile_chart('How much of the time a blade covers each point across one blade&rsquo;s blur, at the propeller&rsquo;s fastest frame, at two distances from the hub. A blade covers a point for part of the frame, so the blur ramps up over a blade&rsquo;s width and is flat where the blade passed over the point throughout. Angles are from the middle of the blur.')}
 <p>It costs 0.3&ndash;0.7 ms a frame at 2560&times;1440 on the M5 MacBook Air, about a third of the blur’s cost, most of it in reading back the previous motion, and 15 MB of memory. Turned off, none of it is compiled in. In the scenes above where little turns by more than a few degrees a frame, it changes the error by under 3%.</p>
