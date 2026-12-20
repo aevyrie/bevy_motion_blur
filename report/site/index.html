@@ -110,10 +110,11 @@ footer{background:#000;color:#a3a3aa;font-size:14px;margin-top:clamp(56px,7vw,11
 .ctl .sep{width:1px;align-self:stretch;margin:4px 3px;background:var(--line)}
 .ctl .ab{display:flex;gap:2px}
 @media (max-width:640px){.ctl{flex-wrap:wrap;gap:2px;padding:4px}.ctl input[type=range]{order:-1;flex-basis:100%;margin:6px 4px}.ctl .sep{display:none}.ctl .fr{min-width:40px}}
+.wip{background:var(--panel);border-bottom:1px solid var(--line);border-top:3px solid var(--red);padding:10px max(5vw,16px);font-size:15px}.wip b{color:var(--red);font-weight:600}.wip .wrap{max-width:1240px;margin:0 auto}
 </style>
 </head>
 <body>
-<div class="wip" role="note" style="background:#ff5b4c;color:#fff;font-weight:600;font-size:15px;text-align:center;padding:10px max(5vw,16px)">Work in progress: this report and the filter it describes are still changing.</div>
+<div class="wip" role="note"><div class="wrap"><b>Work in progress.</b> The plugin, its measurements and this page are still changing.</div></div>
 <div class="hero">
 <header>
 <h1>State-of-the-art motion blur for Bevy</h1>
