@@ -859,7 +859,8 @@ ACES_OUT = np.array([[1.60475, -0.53108, -0.07367], [-0.10208, 1.10813, -0.00605
 
 def display(a):
     """The display curve scores are measured in, as the clips are shown: ACES Fitted, then sRGB."""
-    c = np.nan_to_num(np.asarray(a, np.float32)).clip(0) @ ACES_IN.T
+    # Capped well past where ACES saturates, so the fit's squares can't overflow.
+    c = np.nan_to_num(np.asarray(a, np.float32), posinf=1e4).clip(0, 1e4) @ ACES_IN.T
     c = (c * (c + 0.0245786) - 0.000090537) / (c * (0.983729 * c + 0.4329510) + 0.238081)
     v = (c @ ACES_OUT.T).clip(0, 1)
     return (np.where(v <= 0.0031308, 12.92 * v, 1.055 * np.power(v, 1 / 2.4) - 0.055) * 255).clip(0, 255).astype(np.uint8)
@@ -981,6 +982,7 @@ details.tv summary{cursor:pointer;color:var(--mute);font-size:14px}
 .stage.old .divider,.stage.new .divider{display:none}
 .stage.split{cursor:ew-resize;touch-action:pan-y}
 .tw{overflow-x:auto}
+.scene.gtplayer{background:none;color:inherit;padding:0;margin:20px 0}
 .wip{background:var(--panel);border-bottom:1px solid var(--line);border-top:3px solid var(--red);padding:10px max(5vw,16px);font-size:15px}.wip b{color:var(--red);font-weight:600}.wip .wrap{max-width:1240px;margin:0 auto}
 dialog.lightbox{padding:0;border:0;background:none;max-width:96vw;max-height:94vh;overflow:visible}dialog.lightbox::backdrop{background:rgba(0,0,0,.85)}dialog.lightbox img{display:block;max-width:96vw;max-height:94vh;width:auto;height:auto;cursor:zoom-out}dialog.lightbox button{position:absolute;top:-14px;right:-14px;width:36px;height:36px;border-radius:50%;border:0;background:#fff;color:#000;font-size:22px;line-height:1;cursor:pointer}
 svg.diagram a{cursor:zoom-in}
