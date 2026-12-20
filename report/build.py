@@ -1053,10 +1053,11 @@ JS = r'''
   // The right side: the bottom half of the frame the video is presenting, or of its poster
   // until it has shown one. Mid-seek the video has no frame to give, so the canvas keeps the
   // last until the seek lands.
-  const draw=c=>{const v=c.v;if(c.loaded&&(v.seeking||v.readyState<2))return;const ready=c.loaded&&v.readyState>=2,src=ready?v:c.po,W=ready?v.videoWidth:c.po.naturalWidth,H=(ready?v.videoHeight:c.po.naturalHeight)/2;
+  const draw=c=>{const v=c.v,live=v.readyState>=2&&!v.seeking;if(!live&&c.loaded)return;
+    const src=live?v:c.po,W=live?v.videoWidth:c.po.naturalWidth,H=(live?v.videoHeight:c.po.naturalHeight)/2;
     if(!W||!H)return;if(c.cv.width!==W||c.cv.height!==H){c.cv.width=W;c.cv.height=H;}
-    c.cv.getContext('2d').drawImage(src,0,H,W,H,0,0,W,H);};
-  const poster=c=>{c.loaded=false;c.po=new Image();c.po.onload=()=>draw(c);c.po.src=c.v.poster;};
+    c.cv.getContext('2d').drawImage(src,0,H,W,H,0,0,W,H);if(live)c.loaded=true;};
+  const poster=c=>{c.loaded=false;c.shown=null;c.po=new Image();c.po.onload=()=>draw(c);c.po.src=c.v.poster;};
   // A clip stored several times over counts frames within one period.
   const frames=c=>c.period||Math.round((c.v.duration||0)*c.fps);
   const frameOf=c=>{const f=Math.floor(c.v.currentTime*c.fps+1e-3);return c.period?f%c.period:f;};
@@ -1066,8 +1067,10 @@ JS = r'''
     if(!c.paused&&c.visible)c.v.play().catch(()=>{});
     else c.v.pause();
     c.pp.textContent=c.paused?'▶':'❚❚';c.pp.setAttribute('aria-label',c.paused?'Play':'Pause');};
-  // Pausing lands on a whole frame, so both halves hold the same one.
-  const setPaused=(c,p)=>{const was=c.paused;c.paused=p;apply(c);if(p&&!was&&c.v.readyState>=1)seek(c,frameOf(c));};
+  // Pausing holds the frame on screen, the last one the browser presented: the video's clock
+  // can run a little behind it.
+  const setPaused=(c,p)=>{const was=c.paused;c.paused=p;apply(c);
+    if(p&&!was&&c.v.readyState>=1)seek(c,c.shown!=null?Math.round(c.shown*c.fps):frameOf(c));};
   const seek=(c,f)=>{const n=frames(c);if(!(n>0))return;f=((f%n)+n)%n;both(c).forEach(v=>v.currentTime=(f+0.5)/c.fps);ui(c);};
   // Steps by one frame, landing mid-frame so the browser shows exactly that frame.
   const step=(c,d)=>{setPaused(c,true);seek(c,frameOf(c)+d);};
@@ -1089,12 +1092,15 @@ JS = r'''
   clips.forEach(c=>{
     c.paused=reduce;place(c);poster(c);
     ['loadedmetadata','seeked'].forEach(e=>c.v.addEventListener(e,()=>ui(c)));
-    c.v.addEventListener('loadeddata',()=>{c.loaded=true;draw(c);});
+    c.v.addEventListener('loadeddata',()=>draw(c));
     c.v.addEventListener('seeked',()=>draw(c));
     c.v.addEventListener('timeupdate',()=>ui(c));
     // Drawn as each frame is presented, so the two halves change together.
-    if(c.v.requestVideoFrameCallback){const tick=()=>{draw(c);ui(c);c.v.requestVideoFrameCallback(tick);};c.v.requestVideoFrameCallback(tick);}
+    if(c.v.requestVideoFrameCallback){const tick=(t,m)=>{c.shown=m.mediaTime;draw(c);ui(c);c.v.requestVideoFrameCallback(tick);};c.v.requestVideoFrameCallback(tick);}
     else{const loop=()=>{if(!c.v.paused)draw(c);requestAnimationFrame(loop);};requestAnimationFrame(loop);}
+    // A seek can finish before its frame is ready to copy, and one to the frame already shown
+    // presents nothing new: while paused, the clip in view copies the frame each display frame.
+    const still=()=>{if(c.visible&&c.v.paused)draw(c);requestAnimationFrame(still);};requestAnimationFrame(still);
     c.pp.addEventListener('click',()=>setPaused(c,!c.paused));
     c.ctl.querySelector('.sb').addEventListener('click',()=>step(c,-1));
     c.ctl.querySelector('.sf').addEventListener('click',()=>step(c,1));
