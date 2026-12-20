@@ -373,9 +373,16 @@ def stage_gt(force):
             offset = ((k + 0.5) / n - 0.5) * 0.25
             for f in work.glob('screenshot-*'):
                 f.unlink()
-            run_eval(work, {**GT_ENV, 'MB_OFF': '1', 'MB_TIME_OFFSET': str(offset), 'MB_SCENE': scene, 'MB_SHOTS': shots})
+            env = {**GT_ENV, 'MB_OFF': '1', 'MB_TIME_OFFSET': str(offset), 'MB_SCENE': scene, 'MB_SHOTS': shots}
+            run_eval(work, env)
             for f in frames:
-                subprocess.run([tool('hdracc'), str(d / f'f{f:03d}.acc'), str(work / f'screenshot-f{f:03d}.hdr16')], check=True)
+                shot = work / f'screenshot-f{f:03d}.hdr16'
+                if subprocess.run([tool('hdracc'), str(d / f'f{f:03d}.acc'), str(shot)]).returncode != 0:
+                    # A run cut short leaves a partial file: render this instant once more.
+                    log(f'gt {scene}: instant {k} incomplete, rendering it again')
+                    shot.unlink(missing_ok=True)
+                    run_eval(work, env)
+                    subprocess.run([tool('hdracc'), str(d / f'f{f:03d}.acc'), str(shot)], check=True)
         run_eval(d / 'sharp', {**GT_ENV, 'MB_OFF': '1', 'MB_SCENE': scene, 'MB_SHOTS': shots})
         shutil.rmtree(work)
         write_stamp(d, key)
@@ -402,6 +409,18 @@ def half_res(x):
     return x[:2 * h, :2 * w, :3].reshape(h, 2, w, 2, 3).mean((1, 3))
 
 
+def render_run(work, env, a, b, tries=3):
+    """Renders shots a..b into `work`, again if a run ends with any of them missing."""
+    for attempt in range(tries):
+        shutil.rmtree(work, ignore_errors=True)
+        run_eval(work, env, last_file=f'screenshot-f{b:03d}.hdr16')
+        missing = [f for f in range(a, b + 1) if not (work / f'screenshot-f{f:03d}.hdr16').exists()]
+        if not missing:
+            return
+        log(f'{len(missing)} shots missing from {work} (first f{missing[0]}): rendering again')
+    raise RuntimeError(f'shots still missing from {work} after {tries} runs')
+
+
 def stage_gtclip(force):
     a, b = clip_frames(1, 240)
     d = CACHE / 'gtclip'
@@ -416,8 +435,7 @@ def stage_gtclip(force):
         acc = None
         for k in range(GTCLIP_SUBFRAMES):
             offset = ((k + 0.5) / GTCLIP_SUBFRAMES - 0.5) * float(CLIP_ENV['MB_SHUTTER'])
-            shutil.rmtree(work, ignore_errors=True)
-            run_eval(work, {**base, 'MB_OFF': '1', 'MB_TIME_OFFSET': str(offset)}, last_file=f'screenshot-f{b:03d}.hdr16')
+            render_run(work, {**base, 'MB_OFF': '1', 'MB_TIME_OFFSET': str(offset)}, a, b)
             for i, f in enumerate(range(a, b + 1)):
                 frame = half_res(load_hdr16(work / f'screenshot-f{f:03d}.hdr16')) / GTCLIP_SUBFRAMES
                 if acc is None:
@@ -435,8 +453,7 @@ def stage_gtclip(force):
         stamp = d / f'{name}.stamp'
         if not force and stamp.exists() and stamp.read_text() == key:
             continue
-        shutil.rmtree(work, ignore_errors=True)
-        run_eval(work, env, last_file=f'screenshot-f{b:03d}.hdr16')
+        render_run(work, env, a, b)
         frames = None
         for i, f in enumerate(range(a, b + 1)):
             frame = half_res(load_hdr16(work / f'screenshot-f{f:03d}.hdr16'))
@@ -964,6 +981,7 @@ details.tv summary{cursor:pointer;color:var(--mute);font-size:14px}
 .stage.old .divider,.stage.new .divider{display:none}
 .stage.split{cursor:ew-resize;touch-action:pan-y}
 .tw{overflow-x:auto}
+.wip{background:var(--panel);border-bottom:1px solid var(--line);border-top:3px solid var(--red);padding:10px max(5vw,16px);font-size:15px}.wip b{color:var(--red);font-weight:600}.wip .wrap{max-width:1240px;margin:0 auto}
 dialog.lightbox{padding:0;border:0;background:none;max-width:96vw;max-height:94vh;overflow:visible}dialog.lightbox::backdrop{background:rgba(0,0,0,.85)}dialog.lightbox img{display:block;max-width:96vw;max-height:94vh;width:auto;height:auto;cursor:zoom-out}dialog.lightbox button{position:absolute;top:-14px;right:-14px;width:36px;height:36px;border-radius:50%;border:0;background:#fff;color:#000;font-size:22px;line-height:1;cursor:pointer}
 svg.diagram a{cursor:zoom-in}
 svg.diagram{width:100%;height:auto;display:block;color:var(--ink);font-family:inherit}svg.diagram text{fill:currentColor;font-size:13px}svg.diagram .h{font-weight:600;font-size:14px}svg.diagram .s{fill:var(--mute);font-size:12px}svg.diagram .streak{fill:currentColor;opacity:.18}
@@ -1264,6 +1282,7 @@ def stage_html(force):
 <style>{CSS}</style>
 </head>
 <body>
+<div class="wip" role="note"><div class="wrap"><b>Work in progress.</b> The plugin, its measurements and this page are still changing.</div></div>
 <div class="hero">
 <header>
 <h1>State-of-the-art motion blur for Bevy</h1>
