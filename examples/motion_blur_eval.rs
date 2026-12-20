@@ -23,6 +23,9 @@ use bevy::{
     world_serialization::WorldAsset,
 };
 use bevy_mb_reconstruction::{ReconstructionMotionBlur, ReconstructionMotionBlurPlugin};
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "motion_blur_eval/gpu_queue.rs"]
+mod gpu_queue;
 use std::f32::consts::{PI, TAU};
 
 /// Which motion blur implementation the camera uses, from `MB_IMPL=old|new` (default `new`).
@@ -202,15 +205,14 @@ fn main() {
         shader_path: Some("eval_dl/motion_blur.wesl".into()),
     };
     app.add_plugins((default_plugins, motion_blur_plugin)); // TEMP-MB-TIMING (was DefaultPlugins)
-    // Native runs share the GPU through the machine's queue: compile and load outside it, then
-    // render in its slots. Exclusive for timing, whose numbers are wrong with anything else on the
-    // GPU; shared for renders.
+    // Native runs share the GPU through the machine's queue, where there is one: compile and load
+    // outside it, then render in its slots. Exclusive for timing, whose numbers are wrong with
+    // anything else on the GPU; shared for renders.
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        let queue = gpuq::bevy::GpuqPlugin::default()
-            .name(format!("motion blur eval {}", std::env::var("MB_SCENE").unwrap_or_default()));
-        app.add_plugins(if std::env::var("MB_GPU_TIMING").is_ok() { queue } else { queue.shared() });
-    }
+    app.add_plugins(gpu_queue::GpuQueuePlugin {
+        name: format!("motion blur eval {}", std::env::var("MB_SCENE").unwrap_or_default()),
+        exclusive: std::env::var("MB_GPU_TIMING").is_ok(),
+    });
     app
         .insert_resource(scene)
         .insert_resource(Impl::from_env())
@@ -423,7 +425,7 @@ fn shot_runs() -> Vec<(u32, u32, f32)> {
 }
 
 fn tick_clock(
-    #[cfg(not(target_arch = "wasm32"))] queue: Option<Res<gpuq::bevy::Gpuq>>,
+    #[cfg(not(target_arch = "wasm32"))] queue: Option<Res<gpu_queue::GpuQueue>>,
     mut clock: ResMut<Clock>,
     frame: Res<bevy::diagnostic::FrameCount>,
     asset_server: Res<AssetServer>,
@@ -466,14 +468,13 @@ fn tick_clock(
             clock.loaded = Some((frame.0, bevy::platform::time::Instant::now()));
         }
     } else if let Some((f, at)) = clock.loaded {
-        // With the GPU queue, start once it says every pipeline is compiled; otherwise, after giving
-        // them a while to.
+        // Natively, start once every pipeline is compiled, and from then on render in the GPU
+        // queue's slots; on the web, after giving the pipelines a while to compile.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(queue) = &queue
-            && queue.enabled()
-        {
+        if let Some(queue) = &queue {
             if queue.is_ready() && frame.0 > f + 2 {
                 clock.start = Some(frame.0);
+                queue.start_work();
                 info!("scene clock started at frame {}", frame.0);
             }
             return;
