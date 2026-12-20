@@ -217,11 +217,12 @@ footer{background:#000;color:#a3a3aa;font-size:14px;margin-top:clamp(56px,7vw,11
       ab:[...ctl.querySelectorAll('[data-show]')],x:0.5,show:'split',paused:false,visible:false,fps:+st.dataset.fps||60,period:+st.dataset.period||0};});
   const both=c=>[c.v];
   // The right side: the bottom half of the frame the video is presenting, or of its poster
-  // until it has one.
-  const draw=c=>{const v=c.v,ready=v.readyState>=2,src=ready?v:c.po,W=ready?v.videoWidth:c.po.naturalWidth,H=(ready?v.videoHeight:c.po.naturalHeight)/2;
+  // until it has shown one. Mid-seek the video has no frame to give, so the canvas keeps the
+  // last until the seek lands.
+  const draw=c=>{const v=c.v;if(c.loaded&&(v.seeking||v.readyState<2))return;const ready=c.loaded&&v.readyState>=2,src=ready?v:c.po,W=ready?v.videoWidth:c.po.naturalWidth,H=(ready?v.videoHeight:c.po.naturalHeight)/2;
     if(!W||!H)return;if(c.cv.width!==W||c.cv.height!==H){c.cv.width=W;c.cv.height=H;}
     c.cv.getContext('2d').drawImage(src,0,H,W,H,0,0,W,H);};
-  const poster=c=>{c.po=new Image();c.po.onload=()=>draw(c);c.po.src=c.v.poster;};
+  const poster=c=>{c.loaded=false;c.po=new Image();c.po.onload=()=>draw(c);c.po.src=c.v.poster;};
   // A clip stored several times over counts frames within one period.
   const frames=c=>c.period||Math.round((c.v.duration||0)*c.fps);
   const frameOf=c=>{const f=Math.floor(c.v.currentTime*c.fps+1e-3);return c.period?f%c.period:f;};
@@ -229,9 +230,10 @@ footer{background:#000;color:#a3a3aa;font-size:14px;margin-top:clamp(56px,7vw,11
   const place=c=>{c.st.style.setProperty('--cut',(c.x*100)+'%');c.dv.style.left=(c.x*100)+'%';};
   const apply=c=>{const r=+c.rate.value;both(c).forEach(v=>{v.defaultPlaybackRate=r;v.playbackRate=r;});
     if(!c.paused&&c.visible)c.v.play().catch(()=>{});
-    else{c.v.pause();if(c.v.readyState>=1&&c.paused)seek(c,frameOf(c));}
+    else c.v.pause();
     c.pp.textContent=c.paused?'▶':'❚❚';c.pp.setAttribute('aria-label',c.paused?'Play':'Pause');};
-  const setPaused=(c,p)=>{c.paused=p;apply(c);};
+  // Pausing lands on a whole frame, so both halves hold the same one.
+  const setPaused=(c,p)=>{const was=c.paused;c.paused=p;apply(c);if(p&&!was&&c.v.readyState>=1)seek(c,frameOf(c));};
   const seek=(c,f)=>{const n=frames(c);if(!(n>0))return;f=((f%n)+n)%n;both(c).forEach(v=>v.currentTime=(f+0.5)/c.fps);ui(c);};
   // Steps by one frame, landing mid-frame so the browser shows exactly that frame.
   const step=(c,d)=>{setPaused(c,true);seek(c,frameOf(c)+d);};
@@ -253,7 +255,8 @@ footer{background:#000;color:#a3a3aa;font-size:14px;margin-top:clamp(56px,7vw,11
   clips.forEach(c=>{
     c.paused=reduce;place(c);poster(c);
     ['loadedmetadata','seeked'].forEach(e=>c.v.addEventListener(e,()=>ui(c)));
-    ['loadeddata','seeked'].forEach(e=>c.v.addEventListener(e,()=>draw(c)));
+    c.v.addEventListener('loadeddata',()=>{c.loaded=true;draw(c);});
+    c.v.addEventListener('seeked',()=>draw(c));
     c.v.addEventListener('timeupdate',()=>ui(c));
     // Drawn as each frame is presented, so the two halves change together.
     if(c.v.requestVideoFrameCallback){const tick=()=>{draw(c);ui(c);c.v.requestVideoFrameCallback(tick);};c.v.requestVideoFrameCallback(tick);}
@@ -261,7 +264,7 @@ footer{background:#000;color:#a3a3aa;font-size:14px;margin-top:clamp(56px,7vw,11
     c.pp.addEventListener('click',()=>setPaused(c,!c.paused));
     c.ctl.querySelector('.sb').addEventListener('click',()=>step(c,-1));
     c.ctl.querySelector('.sf').addEventListener('click',()=>step(c,1));
-    c.scrub.addEventListener('input',()=>{setPaused(c,true);seek(c,+c.scrub.value);});
+    c.scrub.addEventListener('input',()=>{const f=+c.scrub.value;setPaused(c,true);seek(c,f);});
     c.rate.addEventListener('change',()=>apply(c));
     c.ab.forEach(b=>b.addEventListener('click',()=>setShow(c,b.dataset.show)));
     let drag=false;const at=e=>{const r=c.st.getBoundingClientRect();c.x=Math.min(1,Math.max(0,(e.clientX-r.left)/r.width));place(c);};
