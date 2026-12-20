@@ -168,7 +168,10 @@ fn main() {
         }); // TEMP-MB-TIMING
     } // TEMP-MB-TIMING
     if std::env::var("MB_HEADLESS").is_ok() {
-        // No window, so frames keep coming when nothing is on screen.
+        // No window, so frames keep coming when nothing is on screen. Timing runs uncapped, so the
+        // GPU stays busy and its clock steady: capped, it idles between frames, clocks down, and
+        // each pass is timed at whatever clock it happens to be at.
+        let frame_wait = if std::env::var("MB_GPU_TIMING").is_ok() { 0.0 } else { 1.0 / 60.0 };
         default_plugins = default_plugins
             .set(WindowPlugin {
                 primary_window: None,
@@ -176,9 +179,7 @@ fn main() {
                 ..default()
             })
             .disable::<bevy::winit::WinitPlugin>()
-            .add(bevy::app::ScheduleRunnerPlugin::run_loop(std::time::Duration::from_secs_f64(
-                1.0 / 60.0,
-            )));
+            .add(bevy::app::ScheduleRunnerPlugin::run_loop(std::time::Duration::from_secs_f64(frame_wait)));
     }
     if std::env::var("MB_SMALL_WINDOW").is_ok() {
         default_plugins = default_plugins.set(WindowPlugin {

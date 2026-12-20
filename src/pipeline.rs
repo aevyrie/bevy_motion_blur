@@ -36,6 +36,8 @@ pub(crate) const PREPARED_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// Each pixel's motion over the last frame in pixels (xy) and linear depth (z), kept for the next
 /// frame. Rgba, because two-channel formats can't be written as storage on WebGPU.
 pub(crate) const HISTORY_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+/// Each 2x2 block's turn, from the velocity history: three pairs of half floats, see `pack_turn`.
+pub(crate) const TURN_FORMAT: TextureFormat = TextureFormat::Rgba32Uint;
 /// The format of the half resolution blur: color, and linear depth in alpha.
 pub(crate) const HALF_RESOLUTION_BLUR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// The format of the tile-resolution velocity textures.
@@ -114,13 +116,20 @@ impl MotionBlurPipeline {
                     texture_storage_2d(TILE_VELOCITY_FORMAT, StorageTextureAccess::WriteOnly),
                 ),
             );
-            // Last frame's motion, read, and this frame's, written for the next.
+            // Last frame's motion, read, and this frame's, written for the next. Then each 2x2
+            // block's turn, written by the history fit and read by the prepare pass, each binding
+            // a placeholder in place of the other.
             let history = (
                 (15, texture_2d(float)),
                 (
                     16,
                     texture_storage_2d(HISTORY_FORMAT, StorageTextureAccess::WriteOnly),
                 ),
+                (
+                    17,
+                    texture_storage_2d(TURN_FORMAT, StorageTextureAccess::WriteOnly),
+                ),
+                (18, texture_2d(TextureSampleType::Uint)),
             );
             let entries = match (compute_prepare, camera_blur) {
                 (true, true) => BindGroupLayoutEntries::with_indices(
@@ -136,6 +145,8 @@ impl MotionBlurPipeline {
                         outputs.1,
                         history.0,
                         history.1,
+                        history.2,
+                        history.3,
                     ),
                 )
                 .to_vec(),
@@ -143,7 +154,7 @@ impl MotionBlurPipeline {
                     ShaderStages::COMPUTE,
                     (
                         entries.0, entries.1, entries.2, entries.3, entries.4, outputs.0,
-                        outputs.1, history.0, history.1,
+                        outputs.1, history.0, history.1, history.2, history.3,
                     ),
                 )
                 .to_vec(),
@@ -351,21 +362,39 @@ impl MotionBlurPrepareKey {
     }
 }
 
-impl SpecializedComputePipeline for MotionBlurPipeline {
-    type Key = MotionBlurPrepareKey;
+/// A compute pass of the prepare pass: the prepare pass itself, or the history fit before it.
+#[derive(PartialEq, Eq, Hash, Clone, Copy)]
+pub struct MotionBlurComputeKey {
+    prepare: MotionBlurPrepareKey,
+    history_fit: bool,
+}
 
-    fn specialize(&self, key: Self::Key) -> ComputePipelineDescriptor {
+impl SpecializedComputePipeline for MotionBlurPipeline {
+    type Key = MotionBlurComputeKey;
+
+    fn specialize(
+        &self,
+        MotionBlurComputeKey {
+            prepare: key,
+            history_fit,
+        }: Self::Key,
+    ) -> ComputePipelineDescriptor {
         let mut shader_defs = key.shader_defs();
         shader_defs.push("COMPUTE_PREPARE".into());
+        let (label, entry_point) = if history_fit {
+            ("motion_blur_history_fit_pipeline", "history_fit")
+        } else {
+            ("motion_blur_prepare_pipeline", "prepare")
+        };
         ComputePipelineDescriptor {
-            label: Some("motion_blur_prepare_pipeline".into()),
+            label: Some(label.into()),
             layout: vec![
                 self.prepare_layout(key.multisampled, key.camera_blur)
                     .clone(),
             ],
             shader: self.shader.clone(),
             shader_defs,
-            entry_point: Some("prepare".into()),
+            entry_point: Some(entry_point.into()),
             // Every element of workgroup memory is written before it is read.
             zero_initialize_workgroup_memory: false,
             ..default()
@@ -500,8 +529,12 @@ impl SpecializedRenderPipeline for MotionBlurPipeline {
 
 /// How a view's prepare pass runs.
 pub enum MotionBlurPreparePipelines {
-    /// One compute pass that also finds each tile's largest velocity.
-    Compute(CachedComputePipelineId),
+    /// One compute pass that also finds each tile's largest velocity, with the velocity history
+    /// after the history fit at half resolution.
+    Compute {
+        history_fit: Option<CachedComputePipelineId>,
+        prepare: CachedComputePipelineId,
+    },
     /// Two fragment passes, without compute shaders.
     Fragment {
         prepare: CachedRenderPipelineId,
@@ -563,11 +596,20 @@ pub(crate) fn prepare_motion_blur_pipelines(
         };
 
         let prepare = if pipeline.compute_prepare {
-            MotionBlurPreparePipelines::Compute(compute_pipelines.specialize(
-                &pipeline_cache,
-                &pipeline,
-                prepare_key,
-            ))
+            let mut specialize = |history_fit| {
+                compute_pipelines.specialize(
+                    &pipeline_cache,
+                    &pipeline,
+                    MotionBlurComputeKey {
+                        prepare: prepare_key,
+                        history_fit,
+                    },
+                )
+            };
+            MotionBlurPreparePipelines::Compute {
+                history_fit: prepare_key.velocity_history.then(|| specialize(true)),
+                prepare: specialize(false),
+            }
         } else {
             MotionBlurPreparePipelines::Fragment {
                 prepare: specialize(MotionBlurPass::Prepare),

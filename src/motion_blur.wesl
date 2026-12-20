@@ -117,6 +117,12 @@ struct PreviousViewUniforms {
 @group(0) @binding(15) var history: texture_2d<f32>;
 @if(VELOCITY_HISTORY)
 @group(0) @binding(16) var history_output: texture_storage_2d<rgba16float, write>;
+// Each 2x2 block's turn, from `history_fit`, as `pack_turn` packs it: written by that pass and
+// read by `prepare`. Each binds a placeholder in place of the other.
+@if(VELOCITY_HISTORY)
+@group(0) @binding(17) var turn_output: texture_storage_2d<rgba32uint, write>;
+@if(VELOCITY_HISTORY)
+@group(0) @binding(18) var turns: texture_2d<u32>;
 @if(COMPUTE_PREPARE)
 @group(0) @binding(11) var tile_max_output: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(12) var half_resolution_blur: texture_2d<f32>;
@@ -162,8 +168,9 @@ fn to_linear_depth(ndc_depth: f32) -> f32 {
     return min(unclamped_linear_depth(ndc_depth), 65504.0 / depth_scale());
 }
 
-/// Packs a pixel's velocity in pixels (xy) and linear depth (z).
-fn prepare_pixel(coords: vec2<i32>, screen_size: vec2<f32>) -> vec4<f32> {
+/// This pixel's motion over the frame in pixels (xy), with camera blur scaled, and its linear
+/// depth (z).
+fn pixel_motion(coords: vec2<i32>, screen_size: vec2<f32>) -> vec3<f32> {
 
     // Use the sample closest to the camera (reverse-Z: the largest depth). Motion vectors are not
     // resolved, and an edge pixel's color is dominated by the object in front, so taking another
@@ -239,48 +246,77 @@ fn prepare_pixel(coords: vec2<i32>, screen_size: vec2<f32>) -> vec4<f32> {
     // Motion vectors are the UV-space distance traveled during an entire frame. Clamped so that an
     // infinite motion vector (an object whose previous position projects through the camera
     // plane) stays finite: scaling it down by its length would give 0 * inf.
-    var motion = clamp(motion_vector * screen_size, vec2(-1e6), vec2(1e6));
-    let linear_depth = to_linear_depth(ndc_depth);
-    // How fast the path turns, in radians per pixel along it, toward `perpendicular(motion)`.
-    var curvature = 0.0;
-    // The shutter angle is the fraction of the frame that the shutter is open, and the blur radius
-    // is half of that.
-    let half_exposure = 0.5 * settings.shutter_angle;
-    let max_len = settings.max_blur * screen_size.x;
-    @if(VELOCITY_HISTORY) {
-        let last = last_motion(coords, motion, linear_depth, screen_size);
-        // The fourth channel keeps how deep the point was a frame before, for the next frame's
-        // circle through three of its positions. Zero where that is unknown, and negative where
-        // something in front hid it.
-        // Kept at half resolution, from one pixel of each 2x2 block: motion and depth hardly change
-        // within one, and at an outline the lookup searches the texels around.
-        if all((coords & vec2(1)) == vec2(0)) {
-            let previous = select(min(last.z, 0.0), last.z, last_found(last));
-            textureStore(history_output, coords / 2, vec4(motion, encode_depth(linear_depth), encode_depth(previous)));
-        }
-        var path = turning_path(coords, motion, linear_depth, last, half_exposure, screen_size);
-        let len = length(path.a);
-        if len > max_len {
-            // Shrinking the whole path keeps its shape.
-            path.a *= max_len / len;
-            path.b *= max_len / len;
-        }
-        // The gather follows each path as a circular arc of this curvature, its bend at the
-        // rendered instant. On a wheel seen at a slant, whose points sweep ellipses on screen, that
-        // differs from the ellipse only toward the ends of a long blur, and keeping the rest of its
-        // shape would take another full resolution texture.
-        let a_length = length(path.a);
-        if a_length > 1e-3 {
-            curvature = (path.a.x * path.b.y - path.a.y * path.b.x) / (a_length * a_length * a_length);
-        }
-        return vec4(path.a, encode_depth(linear_depth), curvature);
+    let motion = clamp(motion_vector * screen_size, vec2(-1e6), vec2(1e6));
+    return vec3(motion, to_linear_depth(ndc_depth));
+}
+
+/// The shutter angle is the fraction of the frame that the shutter is open, and the blur radius
+/// is half of that.
+fn blur_radius() -> f32 {
+    return 0.5 * settings.shutter_angle;
+}
+
+/// The blur path of a pixel with `motion` (xy) and linear depth (z), from the history of the point
+/// under it. A pixel at the corner of a 2x2 block also stores its history for the next frame.
+@if(VELOCITY_HISTORY)
+fn history_path(coords: vec2<i32>, motion: vec3<f32>, screen_size: vec2<f32>) -> Path {
+    let last = last_motion(coords, motion.xy, motion.z, screen_size);
+    // The fourth channel keeps how deep the point was a frame before, for the next frame's
+    // circle through three of its positions. Zero where that is unknown, and negative where
+    // something in front hid it.
+    // Kept at half resolution, from one pixel of each 2x2 block: motion and depth hardly change
+    // within one, and at an outline the lookup searches the texels around.
+    if all((coords & vec2(1)) == vec2(0)) {
+        let previous = select(min(last.z, 0.0), last.z, last_found(last));
+        textureStore(history_output, coords / 2, vec4(motion.xy, encode_depth(motion.z), encode_depth(previous)));
     }
-    var velocity = motion * half_exposure;
+    return turning_path(coords, motion.xy, motion.z, last, blur_radius(), screen_size);
+}
+
+/// The packed blur path of a pixel at linear depth `linear_depth`: its velocity (xy), depth (z)
+/// and curvature (w), shortened to the longest blur allowed.
+@if(VELOCITY_HISTORY)
+fn pack_path(path_in: Path, linear_depth: f32, screen_size: vec2<f32>) -> vec4<f32> {
+    var path = path_in;
+    let max_len = settings.max_blur * screen_size.x;
+    let len = length(path.a);
+    if len > max_len {
+        // Shrinking the whole path keeps its shape.
+        path.a *= max_len / len;
+        path.b *= max_len / len;
+    }
+    // The gather follows each path as a circular arc of this curvature, its bend at the rendered
+    // instant. On a wheel seen at a slant, whose points sweep ellipses on screen, that differs
+    // from the ellipse only toward the ends of a long blur, and keeping the rest of its shape
+    // would take another full resolution texture.
+    return vec4(path.a, encode_depth(linear_depth), path_curvature(path));
+}
+
+/// How fast a path turns, in radians per pixel along it, toward `perpendicular(path.a)`.
+@if(VELOCITY_HISTORY)
+fn path_curvature(path: Path) -> f32 {
+    let a_length = length(path.a);
+    if a_length > 1e-3 {
+        return (path.a.x * path.b.y - path.a.y * path.b.x) / (a_length * a_length * a_length);
+    }
+    return 0.0;
+}
+
+/// The packed velocity of a pixel with `motion` (xy) and linear depth (z), without history: a
+/// straight path.
+fn pack_velocity(motion: vec3<f32>, screen_size: vec2<f32>) -> vec4<f32> {
+    var velocity = motion.xy * blur_radius();
+    let max_len = settings.max_blur * screen_size.x;
     let speed = length(velocity);
     if speed > max_len {
         velocity *= max_len / speed;
     }
-    return vec4(velocity, encode_depth(linear_depth), curvature);
+    return vec4(velocity, encode_depth(motion.z), 0.0);
+}
+
+/// The packed velocity of the pixel at `coords`, without history.
+fn prepare_pixel(coords: vec2<i32>, screen_size: vec2<f32>) -> vec4<f32> {
+    return pack_velocity(pixel_motion(coords, screen_size), screen_size);
 }
 
 /// The linear depth rendered at `coords` this frame, of the sample closest to the camera.
@@ -688,6 +724,83 @@ var<workgroup> tile_curvature: array<f32, 256>;
 @if(COMPUTE_PREPARE)
 var<workgroup> tile_min_length_squared: array<f32, 256>;
 
+/// A block's turn: the complex factor taking its corner pixel's motion to the velocity of its
+/// path (xy), and the path's curvature (z); with the corner's motion (xy) and linear depth (z), for
+/// the other pixels to tell whether they are on the same surface.
+@if(VELOCITY_HISTORY)
+struct Turn {
+    turn: vec3<f32>,
+    corner: vec3<f32>,
+}
+
+@if(VELOCITY_HISTORY)
+fn pack_turn(t: Turn) -> vec4<u32> {
+    return vec4(pack2x16float(t.turn.xy), pack2x16float(vec2(t.turn.z, t.corner.z)), pack2x16float(t.corner.xy), 0u);
+}
+
+@if(VELOCITY_HISTORY)
+fn unpack_turn(p: vec4<u32>) -> Turn {
+    let zw = unpack2x16float(p.y);
+    return Turn(vec3(unpack2x16float(p.x), zw.x), vec3(unpack2x16float(p.z), zw.y));
+}
+
+/// Pass 1a, with velocity history: fits the path of each 2x2 block's corner pixel from the history
+/// of the point under it, and stores the history for the next frame. The history is kept at half
+/// resolution, so this runs at half resolution too: the fit is most of the prepare pass's code,
+/// and run for every pixel it made that pass several times slower, even though most pixels skip
+/// most of it.
+@if(COMPUTE_PREPARE && VELOCITY_HISTORY)
+@compute @workgroup_size(16, 16, 1)
+fn history_fit(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let size = textureDimensions(motion_vectors);
+    let screen_size = vec2<f32>(size);
+    let corner = 2u * global_id.xy;
+    if any(corner >= size) {
+        return;
+    }
+    let motion = pixel_motion(vec2<i32>(corner), screen_size);
+    let path = history_path(vec2<i32>(corner), motion, screen_size);
+    let unturned = motion.xy * blur_radius();
+    let n = dot(unturned, unturned);
+    var turn = vec3(1.0, 0.0, 0.0);
+    if n > 1e-12 {
+        // path.a / unturned, as complex numbers.
+        turn = vec3(
+            vec2(dot(path.a, unturned), unturned.x * path.a.y - unturned.y * path.a.x) / n,
+            path_curvature(path),
+        );
+    }
+    textureStore(turn_output, vec2<i32>(global_id.xy), pack_turn(Turn(turn, motion)));
+}
+
+/// The path of a pixel with `motion` (xy) and linear depth (z), from the turn of a 2x2 block's
+/// corner pixel on the same surface: of its own block, or else of the nearest other one. That is
+/// one at about its depth, and moving alike: their motions differ by under a pixel plus a tenth,
+/// as across a block of anything turning less than half a turn a frame. Straight if none is.
+@if(VELOCITY_HISTORY)
+fn block_path(coords: vec2<i32>, motion: vec3<f32>) -> Path {
+    let size = vec2<i32>(textureDimensions(turns));
+    let block = coords / 2;
+    // Toward the blocks nearest this pixel: those whose corners are a pixel away.
+    let step = select(vec2(-1), vec2(1), (coords & vec2(1)) == vec2(1));
+    var turn = vec3(1.0, 0.0, 0.0);
+    for (var i = 0; i < 4; i++) {
+        let offset = vec2(i & 1, i >> 1u) * step;
+        let t = unpack_turn(textureLoad(turns, clamp(block + offset, vec2(0), size - 1), 0));
+        if abs(motion.z - t.corner.z) < 0.02 * motion.z
+            && length(motion.xy - t.corner.xy) < 0.1 * length(motion.xy) + 1.0 {
+            turn = t.turn;
+            break;
+        }
+    }
+    let a = vec2(turn.x * motion.x - turn.y * motion.y, turn.x * motion.y + turn.y * motion.x)
+        * blur_radius();
+    let a_length = length(a);
+    return Path(a, vec2(-a.y, a.x) * (turn.z * a_length), turn.z * a_length);
+}
+
+/// Pass 1: packs each pixel's velocity and depth, and reduces them to the largest velocity of
+/// each tile.
 @if(COMPUTE_PREPARE)
 @compute @workgroup_size(16, 16, 1)
 fn prepare(
@@ -696,12 +809,20 @@ fn prepare(
     @builtin(workgroup_id) workgroup_id: vec3<u32>,
 ) {
     let size = textureDimensions(motion_vectors);
+    let screen_size = vec2<f32>(size);
     let coords = vec2<i32>(global_id.xy);
     var velocity = vec2(0.0);
     var curvature = 0.0;
     var min_length_squared = 3.4e38;
     if all(global_id.xy < size) {
-        let packed = prepare_pixel(coords, vec2<f32>(size));
+        let motion = pixel_motion(coords, screen_size);
+        var packed: vec4<f32>;
+        @if(VELOCITY_HISTORY) {
+            packed = pack_path(block_path(coords, motion), motion.z, screen_size);
+        }
+        @if(!VELOCITY_HISTORY) {
+            packed = pack_velocity(motion, screen_size);
+        }
         textureStore(prepared_output, coords, packed);
         velocity = packed.xy;
         curvature = packed.w;

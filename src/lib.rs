@@ -6,7 +6,7 @@
 
 use crate::pipeline::{
     HISTORY_FORMAT, MotionBlurPipeline, MotionBlurPipelineIds, MotionBlurPreparePipelines,
-    PREPARED_FORMAT, TILE_DEPTH_FORMAT, TILE_VELOCITY_FORMAT,
+    PREPARED_FORMAT, TILE_DEPTH_FORMAT, TILE_VELOCITY_FORMAT, TURN_FORMAT,
 };
 use bevy::{
     app::{App, Plugin},
@@ -288,6 +288,9 @@ pub struct MotionBlurTextures {
     /// compute prepare pass, and a single texel when the setting is off, since the compute pass's
     /// bind group always has them.
     history: Option<(CachedTexture, CachedTexture)>,
+    /// Each 2x2 block's turn, from the history (`.0`), and a placeholder bound in its place by the
+    /// pass that does not use it (`.1`). Only with the compute prepare pass.
+    turns: Option<(CachedTexture, CachedTexture)>,
     /// The largest velocity of each tile.
     tile_max: CachedTexture,
     /// The largest velocity that reaches each tile, after scattering tiles along their velocity.
@@ -427,6 +430,36 @@ fn prepare_motion_blur_textures(
                 );
                 if *flip { (a, b) } else { (b, a) }
             }),
+            turns: pipeline.compute_prepare.then(|| {
+                let one = Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                };
+                let size = if settings.velocity_history != 0 {
+                    Extent3d {
+                        width: size.width.div_ceil(2),
+                        height: size.height.div_ceil(2),
+                        depth_or_array_layers: 1,
+                    }
+                } else {
+                    one
+                };
+                (
+                    texture(
+                        "motion_blur_turns",
+                        TURN_FORMAT,
+                        size,
+                        TextureUsages::STORAGE_BINDING,
+                    ),
+                    texture(
+                        "motion_blur_turns_placeholder",
+                        TURN_FORMAT,
+                        one,
+                        TextureUsages::STORAGE_BINDING,
+                    ),
+                )
+            }),
             tile_max: texture(
                 "motion_blur_tile_max",
                 TILE_VELOCITY_FORMAT,
@@ -483,7 +516,10 @@ fn prepare_motion_blur_textures(
 
 /// The ready pipelines of the prepare pass, see [`MotionBlurPreparePipelines`].
 enum PreparePipelines<'a> {
-    Compute(&'a ComputePipeline),
+    Compute {
+        history_fit: Option<&'a ComputePipeline>,
+        prepare: &'a ComputePipeline,
+    },
     Fragment {
         prepare: &'a RenderPipeline,
         tile_max: &'a RenderPipeline,
@@ -552,11 +588,24 @@ pub fn motion_blur(
         return;
     };
     let prepare_pipelines = match pipeline_ids.prepare {
-        MotionBlurPreparePipelines::Compute(prepare) => {
+        MotionBlurPreparePipelines::Compute {
+            history_fit,
+            prepare,
+        } => {
             let Some(prepare) = pipeline_cache.get_compute_pipeline(prepare) else {
                 return;
             };
-            PreparePipelines::Compute(prepare)
+            let history_fit = match history_fit {
+                Some(id) => match pipeline_cache.get_compute_pipeline(id) {
+                    Some(pipeline) => Some(pipeline),
+                    None => return,
+                },
+                None => None,
+            };
+            PreparePipelines::Compute {
+                history_fit,
+                prepare,
+            }
         }
         MotionBlurPreparePipelines::Fragment { prepare, tile_max } => {
             let (Some(prepare), Some(tile_max)) = (
@@ -634,10 +683,33 @@ pub fn motion_blur(
             );
         }
     }
+    // The history fit writes the turns that the prepare pass reads: each binds the placeholder in
+    // place of the other.
+    let mut history_fit_entries = prepare_entries.clone();
+    if let Some((turns, placeholder)) = &textures.turns {
+        for (entries, write, read) in [
+            (&mut history_fit_entries, turns, placeholder),
+            (&mut prepare_entries, placeholder, turns),
+        ] {
+            entries.extend(
+                BindGroupEntries::with_indices((
+                    (17, &write.default_view),
+                    (18, &read.default_view),
+                ))
+                .iter()
+                .cloned(),
+            );
+        }
+    }
     let prepare_bind_group = render_device.create_bind_group(
         Some("motion_blur_prepare_bind_group"),
         &prepare_layout,
         &prepare_entries,
+    );
+    let history_fit_bind_group = render_device.create_bind_group(
+        Some("motion_blur_history_fit_bind_group"),
+        &prepare_layout,
+        &history_fit_entries,
     );
     let scatter_bind_group = render_device.create_bind_group(
         Some("motion_blur_scatter_bind_group"),
@@ -655,7 +727,10 @@ pub fn motion_blur(
     // Pass 1: pack each pixel's velocity and depth, and reduce them to the largest velocity of
     // each tile.
     match prepare_pipelines {
-        PreparePipelines::Compute(prepare_pipeline) => {
+        PreparePipelines::Compute {
+            history_fit,
+            prepare: prepare_pipeline,
+        } => {
             let mut compute_pass =
                 ctx.command_encoder()
                     .begin_compute_pass(&ComputePassDescriptor {
@@ -663,6 +738,15 @@ pub fn motion_blur(
                         timestamp_writes: gpu_timing::ctw(&mb_stamps, 0), // TEMP-MB-TIMING (was None)
                     });
             let pass_span = diagnostics.pass_span(&mut compute_pass, "motion_blur_prepare");
+            if let Some(history_fit) = history_fit {
+                compute_pass.set_pipeline(history_fit);
+                compute_pass.set_bind_group(0, &history_fit_bind_group, &prepare_offsets);
+                compute_pass.dispatch_workgroups(
+                    textures.tile_count.width.div_ceil(2),
+                    textures.tile_count.height.div_ceil(2),
+                    1,
+                );
+            }
             compute_pass.set_pipeline(prepare_pipeline);
             compute_pass.set_bind_group(0, &prepare_bind_group, &prepare_offsets);
             compute_pass.dispatch_workgroups(
