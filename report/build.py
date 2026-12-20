@@ -996,8 +996,7 @@ details.tv summary{cursor:pointer;color:var(--mute);font-size:14px}
 }
 .stage{position:relative;aspect-ratio:16/9;overflow:hidden;background:#000;cursor:pointer}
 .stage video{position:absolute;left:0;top:0;width:100%;height:200%;display:block;pointer-events:none}
-.stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none;clip-path:inset(0 0 0 var(--cut,50%))}
-.stage.new canvas{clip-path:none}.stage.old canvas{visibility:hidden}
+.stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none}
 .badge{position:absolute;top:14px;padding:6px 16px;border-radius:8px;font:800 clamp(13px,1.6vw,20px)/1.2 system-ui,sans-serif;letter-spacing:.06em;text-transform:uppercase;pointer-events:none;box-shadow:0 2px 10px rgba(0,0,0,.45)}
 .badge.bt{left:14px;background:rgba(20,22,26,.82);color:#e9eef3;text-transform:none;letter-spacing:0}
 .badge.bo{left:14px;background:rgba(20,22,26,.82);color:#d8dde3}.badge.bn{right:14px;background:#ff5b4c;color:#fff}
@@ -1056,13 +1055,14 @@ JS = r'''
   const draw=c=>{const v=c.v,live=v.readyState>=2&&!v.seeking;if(!live&&c.loaded)return;
     const src=live?v:c.po,W=live?v.videoWidth:c.po.naturalWidth,H=(live?v.videoHeight:c.po.naturalHeight)/2;
     if(!W||!H)return;if(c.cv.width!==W||c.cv.height!==H){c.cv.width=W;c.cv.height=H;}
-    c.cv.getContext('2d').drawImage(src,0,H,W,H,0,0,W,H);if(live)c.loaded=true;};
+    const g=c.cv.getContext('2d'),x=c.show==='old'?W:c.show==='new'?0:Math.round(c.x*W);
+    if(x>0)g.drawImage(src,0,0,x,H,0,0,x,H);if(x<W)g.drawImage(src,x,H,W-x,H,x,0,W-x,H);if(live)c.loaded=true;};
   const poster=c=>{c.loaded=false;c.shown=null;c.po=new Image();c.po.onload=()=>draw(c);c.po.src=c.v.poster;};
   // A clip stored several times over counts frames within one period.
   const frames=c=>c.period||Math.round((c.v.duration||0)*c.fps);
   const frameOf=c=>{const f=Math.floor(c.v.currentTime*c.fps+1e-3);return c.period?f%c.period:f;};
   const ui=c=>{const n=frames(c);if(n>0){const f=Math.min(frameOf(c),n-1);c.scrub.max=n-1;c.scrub.value=f;c.fr.textContent=(f+1)+'/'+n;}};
-  const place=c=>{c.st.style.setProperty('--cut',(c.x*100)+'%');c.dv.style.left=(c.x*100)+'%';};
+  const place=c=>{c.dv.style.left=(c.x*100)+'%';if(c.po)draw(c);};
   const apply=c=>{const r=+c.rate.value;both(c).forEach(v=>{v.defaultPlaybackRate=r;v.playbackRate=r;});
     if(!c.paused&&c.visible)c.v.play().catch(()=>{});
     else c.v.pause();
@@ -1075,7 +1075,7 @@ JS = r'''
   // Steps by one frame, landing mid-frame so the browser shows exactly that frame.
   const step=(c,d)=>{setPaused(c,true);seek(c,frameOf(c)+d);};
   const setShow=(c,s)=>{c.show=s;c.st.classList.remove('split','old','new');c.st.classList.add(s);
-    c.ab.forEach(b=>b.setAttribute('aria-pressed',b.dataset.show===s));};
+    c.ab.forEach(b=>b.setAttribute('aria-pressed',b.dataset.show===s));draw(c);};
   const flip=c=>setShow(c,c.show==='old'?'new':'old');
   // Only one player runs at a time: the clip or frame-rate row nearest the middle of the window.
   // Several high-resolution 60 fps videos decoding at once stutter; the rest hold their frame.
@@ -1218,8 +1218,9 @@ def html_attr(s):
 def player_markup(cid, title, period, left='Old', right='New', left_name='old filter', right_name='new',
                   left_src=None, right_src=None, ab_src=None):
     """The split player. Both sides are one video, the left side stacked over the right, so they
-    can't drift apart: the video shows its top half, and a canvas over it, cut off at a divider
-    that can be dragged, draws the bottom half of each frame as the browser presents it."""
+    can't drift apart. A canvas over the video draws each frame as the browser presents it: the
+    top half left of a divider that can be dragged, the bottom half right of it. Both halves go
+    through the canvas, so the browser converts their colours the same way."""
     left_src = left_src or f'{cid}_old'
     right_src = right_src or f'{cid}_new'
     ab_src = ab_src or f'{cid}_ab'
