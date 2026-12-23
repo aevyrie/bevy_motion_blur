@@ -1287,11 +1287,13 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         // small weight, and its brightness turns that into a visible smear perpendicular to its
         // motion. Instead, measure how far the center lies from the line the sample sweeps along.
         let sample_direction = v_s / max(length(v_s), 1e-6);
-        // With some slack that grows with the distance: the samples follow one direction, and across
-        // something tumbling the motion differs from it. Rejected there, the edge of its blur breaks
-        // up, most visibly on something very bright. Twice as much lets the leak above back in.
+        // Some slack grows with the distance, for motion that differs across an object: a car turning
+        // a few degrees, or something tumbling, whose blur has a ragged edge without it. A curved path
+        // follows the sample's actual motion, so it needs less, and more would put a fringe around
+        // the rim of a spinning disc seen at an angle.
+        let slack = select(0.1, 0.04, abs(curvature_s) > 1e-4);
         let w_b = saturate(2.0 - arc_distance(sample_direction, curvature_s, vec2<f32>(p - sample_coords))
-            / (1.0 + 0.1 * sample_distance));
+            / (1.0 + slack * sample_distance));
 
         // A sample in front counts if its own blur reaches the center pixel. A sample behind counts
         // if the center pixel's blur reaches it, revealing the background behind the center.
