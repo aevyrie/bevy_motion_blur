@@ -556,13 +556,16 @@ fn turning_path(
                     // only trust it where it moves about as fast as the motion vector says. A wild
                     // velocity would become its whole tile's, and blur its neighbors along it.
                     // Loosely: on a circle seen at 70 degrees, the speed on screen varies threefold
-                    // around it. Not by direction: the motion vector is the chord of the whole last
-                    // frame's turn, which on a circle seen at an angle can point more than 90
-                    // degrees away from where the point is heading now, from a turn of 106 degrees
-                    // seen at 60 degrees, and of 40 seen at 80.
+                    // around it. It should also head the way of the motion vector, but that is the
+                    // chord of the whole last frame's turn, which on a circle seen at an angle can
+                    // point more than 90 degrees away from where the point is heading now: from a
+                    // turn of 106 degrees seen at 60 degrees, and of 40 seen at 80. Something
+                    // spinning turns by nearly the same angle each frame, which a circle through a
+                    // wrong depth rarely does, so only believe a path that heads back if it does.
                     let chord = length(motion) * half_exposure;
                     let speed = length(path.a);
-                    if speed > 0.3 * chord && speed < 3.3 * chord {
+                    let steady = abs(ratio - 1.0) < 0.05;
+                    if speed > 0.3 * chord && speed < 3.3 * chord && (steady || dot(path.a, motion) > 0.0) {
                         return path;
                     }
                 }
