@@ -234,7 +234,7 @@ fn main() {
             (
                 tick_clock,
                 capture.run_if(resource_exists::<Offscreen>),
-                fix_blended_materials,
+                (fix_blended_materials, light_from_sky),
                 animate_debris
                     .run_if(|s: Res<Scene>| matches!(*s, Scene::Destruction | Scene::DestructionNight)),
                 animate_projectiles
@@ -1200,11 +1200,10 @@ fn setup_scene(
                 brightness: if scene.night() { 3.0 } else { 12_000.0 },
                 ..default()
             },
-            GeneratedEnvironmentMapLight {
-                environment_map: sky,
+            SkyLight {
+                sky,
                 // The same as the skybox, so that shade is lit as brightly as the visible sky implies.
                 intensity: if scene.night() { 3.0 } else { 12_000.0 },
-                ..default()
             },
         ));
         let mut sun = commands.spawn((
@@ -1365,6 +1364,40 @@ fn setup_scene(
 // -------------------------------------------------------------------------------------------------
 // Assets and helpers
 // -------------------------------------------------------------------------------------------------
+
+/// Lights the view with a sky image, without the sun in it: see `light_from_sky`.
+#[derive(Component)]
+struct SkyLight {
+    sky: Handle<Image>,
+    intensity: f32,
+}
+
+/// Turns a `SkyLight` into an environment map light once its image has loaded, with the sun taken
+/// out. The sun is half a degree across and holds two fifths of all the light in the image. The
+/// directional light already stands for it, and the environment map's filter hits something that
+/// small only by chance, which covers everything in small bright squares.
+fn light_from_sky(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    lights: Query<(Entity, &SkyLight)>,
+) {
+    // The brightest cloud away from the sun is 2.5, here as a 16-bit float. Positive floats sort
+    // like the integers with the same bits.
+    const BRIGHTEST_CLOUD: u16 = 0x4100;
+    for (entity, light) in &lights {
+        let Some(mut sky) = images.get(&light.sky).cloned() else { continue };
+        assert_eq!(sky.texture_descriptor.format, bevy::render::render_resource::TextureFormat::Rgba16Float);
+        for channel in sky.data.as_mut().expect("the sky stays in memory").chunks_exact_mut(2) {
+            let value = u16::from_le_bytes([channel[0], channel[1]]).min(BRIGHTEST_CLOUD);
+            channel.copy_from_slice(&value.to_le_bytes());
+        }
+        commands.entity(entity).remove::<SkyLight>().insert(GeneratedEnvironmentMapLight {
+            environment_map: images.add(sky),
+            intensity: light.intensity,
+            ..default()
+        });
+    }
+}
 
 /// Leaves use alpha blending, which writes neither depth nor motion vectors, so blended objects
 /// can't be motion blurred by any post process. Leaf textures are cut out, so switch fully opaque

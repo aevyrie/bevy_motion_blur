@@ -169,7 +169,7 @@ _inputs = None
 # Renders are keyed on what they depend on, not on the eval binary, which changes with any edit
 # to any scene. Bump a scene's entry when its code in the eval changes, and EVAL_EPOCH when code
 # every scene shares does (capture, clock, lighting, the camera).
-EVAL_EPOCH = 1
+EVAL_EPOCH = 2
 SCENE_EPOCH = {'motion': 5, 'wheel': 5, 'test': 4, 'disc': 2, 'run': 4, 'car_turn': 4}
 
 
