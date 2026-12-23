@@ -130,6 +130,9 @@ SHEETS = [
 # Ground truth averages the whole of a 360° shutter; the filters run with the blur cap off.
 SPIN_ENV = {**GT_ENV, 'MB_SCENE': 'disc', 'MB_SHOTS': '60', 'MB_TIMESCALE': '1.0', 'MB_SHUTTER': '1.0'}
 SPIN_SPEEDS = [99, 48, 24, 12]  # degrees a frame; the sheet shows the first
+# (degrees a frame, degrees the disc leans back): seen as an ellipse, whose points follow no circle.
+# Scored and logged, but not on the page.
+SPIN_TILTED = [(24, 60), (24, 80), (99, 60), (99, 80)]
 # The disc is unlit, seen face on and spins rigidly about the middle of the frame, so its ground
 # truth is the sharp frame averaged over the turn the shutter spans: one render instead of one per
 # instant. It matches ground truth from 32 rendered instants at 24 degrees a frame to 1.1 RMSE, most
@@ -644,11 +647,31 @@ def rotated_average(sharp, deg, n):
     return out
 
 
+def tilted(flat, sharp, tilt):
+    """The face-on disc in `flat` leaned back by `tilt` degrees, over the background of `sharp`, a
+    render of it leaned back. The disc scene's camera is orthographic, so this only squashes it."""
+    cy, squash = SPIN_CENTER[1], math.cos(math.radians(tilt))
+    yy, xx = np.mgrid[0:flat.shape[0], 0:flat.shape[1]].astype(np.float32)
+    dy = (yy + 0.5 - cy) / squash
+    row = (dy + cy - 0.5).clip(0, flat.shape[0] - 1.001)
+    top = np.floor(row).astype(int)
+    f = (row - top)[..., None]
+    cols = xx.astype(int)
+    inside = (xx + 0.5 - SPIN_CENTER[0]) ** 2 + dy ** 2 < (SPIN_RADIUS - 1.5) ** 2
+    out = sharp.copy()
+    out[inside] = (flat[top, cols] * (1 - f) + flat[top + 1, cols] * f)[inside]
+    return out
+
+
 def stage_spin(force):
-    """Ground truth and each configuration on the spinning disc, at each speed."""
-    for deg in SPIN_SPEEDS:
+    """Ground truth and each configuration on the spinning disc, at each speed and tilt."""
+    for deg, tilt in [(deg, 0) for deg in SPIN_SPEEDS] + SPIN_TILTED:
         base = {**SPIN_ENV, 'MB_SPIN': str(deg)}
-        gt = CACHE / 'spin' / str(deg) / 'gt'
+        case = CACHE / 'spin' / str(deg)
+        if tilt:
+            base['MB_TILT'] = str(tilt)
+            case = case.with_name(f'{deg}_tilt{tilt}')
+        gt = case / 'gt'
         n = max(64, 2 * deg)
         key = json.dumps([base, 'rotated', n, SPIN_CENTER, SPIN_RADIUS, SCENE_EPOCH.get('disc', 1)], sort_keys=True)
         if force or not stamp_ok(gt, key):
@@ -657,17 +680,22 @@ def stage_spin(force):
             if force or not sharp_file.exists():
                 shutil.rmtree(gt / 'sharp', ignore_errors=True)
                 run_eval(gt / 'sharp', {**base, 'MB_OFF': '1'})
-            avg = rotated_average(load_hdr16(sharp_file), deg, n)
+            sharp = load_hdr16(sharp_file)
+            if tilt:
+                # The face-on case comes first, so its average is there.
+                avg = tilted(load_acc(CACHE / 'spin' / str(deg) / 'gt' / 'f060.acc'), sharp, tilt)
+            else:
+                avg = rotated_average(sharp, deg, n)
             # As an accumulation of one frame, which is what hdrerr and load_acc read.
             with open(gt / 'f060.acc', 'wb') as f:
                 f.write(np.array([avg.shape[1], avg.shape[0], 1], np.uint32).tobytes())
                 f.write(avg.astype(np.float32).tobytes())
             write_stamp(gt, key)
-            log(f'spin {deg}: ground truth in {time.time() - t0:.0f}s')
+            log(f'spin {case.name}: ground truth in {time.time() - t0:.0f}s')
         # The rim crops show the new filter at full resolution too, at the fastest speed only.
-        extra = [RIM_FULL] if deg == SPIN_SPEEDS[0] else []
+        extra = [RIM_FULL] if case.name == str(SPIN_SPEEDS[0]) else []
         for cfg, _, env in SPIN_CONFIGS + extra:
-            d = CACHE / 'spin' / str(deg) / cfg
+            d = case / cfg
             full = {**base, **env, 'MB_MAXBLUR': '1'}
             k2 = render_key(full)
             if force or not stamp_ok(d, k2):
@@ -679,7 +707,7 @@ def stage_spin(force):
                                   str(gt / 'f060.acc')], check=True, capture_output=True, text=True).stdout
             score = {k: float(v) for k, v in re.findall(r'(\w+)=([\d.]+)', out)}
             (d / 'score.json').write_text(json.dumps(score))
-            log(f'spin {deg} {cfg}: {score["rmse"]:.2f}')
+            log(f'spin {case.name} {cfg}: {score["rmse"]:.2f}')
 
 
 def spin_rmse(deg, cfg):

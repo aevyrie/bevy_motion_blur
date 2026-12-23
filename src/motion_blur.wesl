@@ -1362,6 +1362,33 @@ fn smooth_half_tap(
     return result;
 }
 
+/// The path that the smoothing follows: its direction (xy), one stratum of the gather's samples
+/// along it in pixels (z), and its curvature (w).
+///
+/// A pixel whose own blur is longer than a stratum along the dominant velocity is blurred along its
+/// own path, so it is smoothed along that. The dominant velocity is the same for a whole tile and
+/// straight, and would smear something spinning across its path, differently in every tile. Other
+/// pixels mostly show the blur of something faster passing over them, which follows the dominant
+/// velocity.
+fn smoothing_path(center: vec4<f32>, v_max: vec2<f32>, v_max_length: f32, n: f32) -> vec4<f32> {
+    let tile_step = 4.0 * v_max_length / n;
+    let own_length = length(center.xy);
+    // Without velocity history, the curvature is zero.
+    return select(
+        vec4(v_max / v_max_length, tile_step, 0.0),
+        vec4(center.xy / max(own_length, 1e-6), 4.0 * own_length / n, center.w),
+        own_length - 0.5 >= tile_step,
+    );
+}
+
+/// The two points `distance` pixels ahead (xy) and behind (zw) along a `smoothing_path`, relative
+/// to its pixel. A stratum is a small part of the blur, over which the arc is close to a parabola.
+fn smoothing_offsets(path: vec4<f32>, distance: f32) -> vec4<f32> {
+    let along = path.xy * distance;
+    let bend = vec2(-path.y, path.x) * (0.5 * path.w * distance * distance);
+    return vec4(bend + along, bend - along);
+}
+
 @fragment
 fn upsample(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<i32>(position.xy);
@@ -1382,12 +1409,12 @@ fn upsample(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         let v_max = textureLoad(neighbor_max_velocity, min(p / TILE_SIZE, tile_count - 1), 0).xy;
         let v_max_length = length(v_max);
         let n = f32(gather_sample_count(v_max_length));
-        // The width of one stratum of the gather's samples along the dominant velocity.
-        let sample_step = 4.0 * v_max_length / n;
+        let path = smoothing_path(center, v_max, v_max_length, n);
+        // The width of one stratum of the gather's samples.
+        let sample_step = path.z;
         if sample_step < 1.5 {
             return textureLoad(half_resolution_blur, p, 0);
         }
-        let direction = v_max / v_max_length;
         var smooth_blurred = vec3(0.0);
         var smooth_weight = 0.0;
         // The blur added over static neighbors, from static neighbors only: subtracting the sharp
@@ -1399,9 +1426,9 @@ fn upsample(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         for (var i = 0; i <= taps; i++) {
             let t = f32(i) / f32(taps);
             let tent = 1.0 - t * 0.5;
-            let offset = vec2<i32>(round(direction * (t * radius)));
-            let q_plus = clamp(p + offset, vec2(0), screen_size - 1);
-            let q_minus = clamp(p - offset, vec2(0), screen_size - 1);
+            let offsets = vec4<i32>(round(smoothing_offsets(path, t * radius)));
+            let q_plus = clamp(p + offsets.xy, vec2(0), screen_size - 1);
+            let q_minus = clamp(p + offsets.zw, vec2(0), screen_size - 1);
             let blurred_plus = textureLoad(half_resolution_blur, q_plus, 0).rgb;
             let blurred_minus = textureLoad(half_resolution_blur, q_minus, 0).rgb;
             // Taps come in mirrored pairs (the center counts once).
@@ -1445,9 +1472,9 @@ fn upsample(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let smooth_v_length = length(smooth_v_max);
     let smooth_samples = max(2u * settings.samples, 2u);
     let smooth_n = f32(min(smooth_samples, max(2u, 2u * u32(ceil(smooth_v_length * 0.5)))));
-    let smooth_step = 4.0 * smooth_v_length / smooth_n;
+    let smooth_path = smoothing_path(center, smooth_v_max, smooth_v_length, smooth_n);
+    let smooth_step = smooth_path.z;
     if smooth_step >= 1.5 {
-        let direction = smooth_v_max / smooth_v_length;
         // Blurred pixels are RES_SCALE apart, so taps closer than that read the same ones.
         let radius = max(smooth_step, f32(RES_SCALE));
         let taps = clamp(i32(radius / f32(2 * RES_SCALE)), 1, SMOOTH_TAPS);
@@ -1460,12 +1487,12 @@ fn upsample(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             let tent = 1.0 - t * 0.5;
             // Taps come in mirrored pairs (the center counts once).
             let pair = select(1.0, 0.5, i == 0);
-            let offset = vec2<i32>(round(direction * (t * radius)));
+            let offsets = vec4<i32>(round(smoothing_offsets(smooth_path, t * radius)));
             // The two taps of the pair, written out rather than in a loop over an array: an array
             // indexed in a loop can end up in slow per-thread memory, which slows this whole pass,
             // even for pixels that never come here.
-            let plus = smooth_half_tap(p + offset, screen_size, half_size, smooth_step, center_color.rgb);
-            let minus = smooth_half_tap(p - offset, screen_size, half_size, smooth_step, center_color.rgb);
+            let plus = smooth_half_tap(p + offsets.xy, screen_size, half_size, smooth_step, center_color.rgb);
+            let minus = smooth_half_tap(p + offsets.zw, screen_size, half_size, smooth_step, center_color.rgb);
             smooth_blurred += (plus.blurred + minus.blurred) * (tent * pair);
             smooth_weight += (plus.on_surface + minus.on_surface) * (tent * pair);
             // A pair counts only as much as its weaker tap, so that the window stays centered at a
