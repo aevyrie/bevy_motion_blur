@@ -472,7 +472,10 @@ fn tick_clock(
         // queue's slots; on the web, after giving the pipelines a while to compile.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(queue) = &queue {
-            if queue.is_ready() && frame.0 > f + 2 {
+            // On a fixed frame, since the noise pattern changes every frame: started whenever the
+            // pipelines happen to be ready, two runs of the same shader differ in up to a tenth
+            // of their pixels.
+            if queue.is_ready() && frame.0 > f + 2 && frame.0.is_multiple_of(32) {
                 clock.start = Some(frame.0);
                 queue.start_work();
                 info!("scene clock started at frame {}", frame.0);
