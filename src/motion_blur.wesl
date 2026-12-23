@@ -1116,46 +1116,15 @@ fn along_path(direction: vec2<f32>, distance: f32, curvature: f32) -> vec2<f32> 
     return (direction * sin(a) + vec2(-direction.y, direction.x) * (1.0 - cos(a))) / curvature;
 }
 
-/// A pixel's `Path`, from its prepared velocity and curvature: a circular arc.
-fn arc_path(velocity: vec2<f32>, curvature: f32) -> Path {
-    let len = length(velocity);
-    let direction = velocity / max(len, 1e-6);
-    return Path(velocity, vec2(-direction.y, direction.x) * (curvature * len * len), curvature * len);
-}
-
-/// The point at `s` (-1 to 1) along a `Path`.
-fn path_point(path: Path, s: f32) -> vec2<f32> {
-    if abs(path.theta) < 1e-3 {
-        return path.a * s + path.b * (0.5 * s * s);
-    }
-    let angle = path.theta * s;
-    return path.a * (sin(angle) / path.theta)
-        + path.b * ((1.0 - cos(angle)) / (path.theta * path.theta));
-}
-
-/// How far `q` is from a `Path` through the origin, in pixels.
-fn path_distance(path: Path, q: vec2<f32>) -> f32 {
-    let a_length = length(path.a);
-    // `path.a * sin + path.b * (1 - cos)`, divided by `theta` and its square, maps the unit circle
-    // centered on (0, 1) onto the path's ellipse.
-    let u = path.a / path.theta;
-    let v = path.b / (path.theta * path.theta);
-    let det = u.x * v.y - u.y * v.x;
-    if abs(path.theta) > 1e-3 && abs(det) > 1e-3 * dot(u, u) {
-        let x = (q.x * v.y - q.y * v.x) / det;
-        let y = (u.x * q.y - u.y * q.x) / det;
-        let r = vec2(x, y - 1.0);
-        let r_length = max(length(r), 1e-6);
-        // Off the circle by `r_length - 1` along its radius; on screen, that is the area the map
-        // scales by over the length it scales the tangent by.
-        let tangent = vec2(-r.y, r.x) / r_length;
-        return abs(r_length - 1.0) * abs(det) / max(length(u * tangent.x + v * tangent.y), 1e-6);
-    }
-    // Nearly straight, or seen edge on: the parabola.
-    let direction = path.a / max(a_length, 1e-6);
-    let along = dot(q, direction);
-    let curvature = (path.a.x * path.b.y - path.a.y * path.b.x) / max(a_length * a_length * a_length, 1e-9);
-    return abs(direction.x * q.y - direction.y * q.x - 0.5 * curvature * along * along);
+/// How far `q` is, in pixels, from the path through the origin that starts out along `direction` and
+/// turns by `curvature` radians per pixel: a circle of radius `r = 1 / curvature`, with its center
+/// at `c = r * perpendicular(direction)`. That is `|q - c| - r`, written as
+/// `(|q|^2 - 2 dot(q, c)) / (|q - c| + r)` and scaled by the curvature, so that it holds down to a
+/// straight line, without a branch or dividing by the curvature.
+fn arc_distance(direction: vec2<f32>, curvature: f32, q: vec2<f32>) -> f32 {
+    let perpendicular = vec2(-direction.y, direction.x);
+    return abs(curvature * dot(q, q) - 2.0 * dot(q, perpendicular))
+        / (length(curvature * q - perpendicular) + 1.0);
 }
 
 /// The gather pass's output alpha. At half resolution it carries the blurred pixel's linear depth,
@@ -1263,9 +1232,7 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     // dominant velocity to explore the perpendicular.
     let static_extent = select(v_max_length, across_length, has_across);
     let center_extent = mix(static_extent, min(v_c_length, v_max_length), center_moving);
-    let center_path = arc_path(center.xy, curvature_c);
-    // Samples along a moving center follow its own path, ellipse and all.
-    let follow_center = center_moving >= 1.0;
+    let center_direction = center.xy / max(length(center.xy), 1e-6);
 
     // Samples are split into two layers. The foreground layer is made of samples in front of the
     // center pixel whose blur passes over it, and covers the pixel by the fraction of samples that
@@ -1295,11 +1262,7 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         let curvature = select(curvature_n, curvature_c, along_center);
         let sample_distance = abs(t) * extent;
         let sample_coords = clamp(
-            p + vec2<i32>(round(select(
-                along_path(direction, t * extent, curvature),
-                path_point(center_path, t * extent / v_c_length),
-                along_center && follow_center,
-            ))),
+            p + vec2<i32>(round(along_path(direction, t * extent, curvature))),
             vec2(0),
             screen_size - 1,
         );
@@ -1325,11 +1288,11 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         // bright object moving mostly sideways, sampled from a static pixel above it, still gets a
         // small weight, and its brightness turns that into a visible smear perpendicular to its
         // motion. Instead, measure how far the center lies from the line the sample sweeps along.
-        let sample_path = Path(v_s, vec2(-v_s.y, v_s.x) * (curvature_s * length(v_s)), curvature_s * length(v_s));
+        let sample_direction = v_s / max(length(v_s), 1e-6);
         // A curved path follows the sample's actual motion, so it needs none of the slack that a
         // straight one does for a car's motion turning a few degrees off its neighbor's.
         let slack = select(0.1, 0.02, abs(curvature_s) > 1e-4);
-        let w_b = saturate(2.0 - path_distance(sample_path, vec2<f32>(p - sample_coords))
+        let w_b = saturate(2.0 - arc_distance(sample_direction, curvature_s, vec2<f32>(p - sample_coords))
             / (1.0 + slack * sample_distance));
 
         // A sample in front counts if its own blur reaches the center pixel. A sample behind counts
@@ -1350,7 +1313,7 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         // something spinning, that path circles inside the object's outline, which never moves,
         // so what is behind it is never revealed: tested by direction and reach alone, the ground
         // behind a spinning wheel shows through it.
-        let on_center_path = mix(1.0, saturate(2.0 - path_distance(center_path, vec2<f32>(sample_coords - p))
+        let on_center_path = mix(1.0, saturate(2.0 - arc_distance(center_direction, curvature_c, vec2<f32>(sample_coords - p))
             / (1.0 + 0.1 * sample_distance)), center_moving);
         let behind = background * reaches(sample_distance, v_c_length) * w_a * on_center_path;
         foreground_sum += sample_color * front;
@@ -1422,6 +1385,7 @@ fn smooth_half_tap(
     result.on_surface = on_surface;
     // As at full resolution, the blur added over static pixels only comes from static pixels on the
     // same surface.
+    // Read even where a fast pixel has no use for it: branching around the read made this pass slower.
     result.added = added_blur(tap.rgb, textureLoad(screen_texture, q, 0).rgb, center_color);
     result.added_weight = on_surface * saturate(1.0 - (length(q_prepared.xy) - 0.5) / smooth_step);
     return result;
