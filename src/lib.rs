@@ -288,9 +288,10 @@ pub struct MotionBlurTextures {
     /// compute prepare pass, and a single texel when the setting is off, since the compute pass's
     /// bind group always has them.
     history: Option<(CachedTexture, CachedTexture)>,
-    /// Each 2x2 block's turn, from the history (`.0`), and a placeholder bound in its place by the
-    /// pass that does not use it (`.1`). Only with the compute prepare pass.
-    turns: Option<(CachedTexture, CachedTexture)>,
+    /// Each 2x2 block's turn, from the history (`.0`), and placeholders for the bindings a pass
+    /// does not use (`.1`): two, as WebGPU does not allow one texture in two writable bindings,
+    /// even unused. Only with the compute prepare pass.
+    turns: Option<(CachedTexture, [CachedTexture; 2])>,
     /// The largest velocity of each tile.
     tile_max: CachedTexture,
     /// The largest velocity that reaches each tile, after scattering tiles along their velocity.
@@ -445,19 +446,14 @@ fn prepare_motion_blur_textures(
                 } else {
                     one
                 };
+                let mut turns =
+                    |label, size| texture(label, TURN_FORMAT, size, TextureUsages::STORAGE_BINDING);
                 (
-                    texture(
-                        "motion_blur_turns",
-                        TURN_FORMAT,
-                        size,
-                        TextureUsages::STORAGE_BINDING,
-                    ),
-                    texture(
-                        "motion_blur_turns_placeholder",
-                        TURN_FORMAT,
-                        one,
-                        TextureUsages::STORAGE_BINDING,
-                    ),
+                    turns("motion_blur_turns", size),
+                    [
+                        turns("motion_blur_turns_placeholder_a", one),
+                        turns("motion_blur_turns_placeholder_b", one),
+                    ],
                 )
             }),
             tile_max: texture(
@@ -674,9 +670,9 @@ pub fn motion_blur(
         );
     }
     // The history fit reads the last frame's history and writes this frame's, and the turns. The
-    // prepare pass reads what it wrote, with a placeholder bound for the outputs.
+    // prepare pass reads what it wrote, with placeholders bound for the outputs.
     let mut history_fit_entries = prepare_entries.clone();
-    if let (Some((history, last_history)), Some((turns, placeholder))) =
+    if let (Some((history, last_history)), Some((turns, [unused_a, unused_b]))) =
         (&textures.history, &textures.turns)
     {
         for (entries, read_history, write_history, write_turns, read_turns) in [
@@ -685,15 +681,9 @@ pub fn motion_blur(
                 last_history,
                 history,
                 turns,
-                placeholder,
+                unused_a,
             ),
-            (
-                &mut prepare_entries,
-                history,
-                placeholder,
-                placeholder,
-                turns,
-            ),
+            (&mut prepare_entries, history, unused_a, unused_b, turns),
         ] {
             entries.extend(
                 BindGroupEntries::with_indices((

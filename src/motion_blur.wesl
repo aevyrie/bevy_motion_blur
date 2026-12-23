@@ -25,6 +25,9 @@
 //    weighted by depth order, velocity magnitude, *and* velocity direction. Regions where
 //    everything moves the same way take a cheaper path that only blurs color.
 //
+// With velocity history, `history_fit` (compute) runs before `prepare` at half resolution, and works
+// out how the path of each 2x2 block curves from where its corner pixel was in the last frames.
+//
 // With `half_resolution`, `gather` blurs a quarter of the pixels, and `upsample` fills in the
 // others.
 //
@@ -117,8 +120,8 @@ struct PreviousViewUniforms {
 @group(0) @binding(15) var history: texture_2d<f32>;
 @if(VELOCITY_HISTORY)
 @group(0) @binding(16) var history_output: texture_storage_2d<rgba16float, write>;
-// Each 2x2 block's turn, from `history_fit`, as `pack_turn` packs it: written by that pass and
-// read by `prepare`. Each binds a placeholder in place of the other.
+// Each 2x2 block's turn: written by `history_fit` and read by `prepare`. `prepare` also has the
+// history that `history_fit` just wrote bound as `history`, rather than the last frame's.
 @if(VELOCITY_HISTORY)
 @group(0) @binding(17) var turn_output: texture_storage_2d<rgba16float, write>;
 @if(VELOCITY_HISTORY)

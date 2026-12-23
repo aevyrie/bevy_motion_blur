@@ -143,6 +143,7 @@ SPIN_CROP = (0, 0, 2560, 1440)  # the whole frame
 # GPU timing: median over 400 frames.
 # Each configuration is timed this many times; the lowest median is kept.
 TIMING_ROUNDS = 2
+TEXT_MACHINE = 'M5 MacBook Air'  # whose timings the page's text quotes
 # Results per machine, kept in the repository so the page can show machines other than this one.
 # The timing stage writes this machine's entry.
 TIMING_RESULTS = HERE / 'timing.json'
@@ -1336,8 +1337,8 @@ def stage_html(force):
                 '<td>&ndash;</td>' if v is None else f'<td{" class=best" if v == best else ""}>{v:.2f}</td>'
                 for v in vals) + (f'<td>{vals[0] / vals[1]:.1f}&times;</td>' if vals[0] and vals[1] else '<td>&ndash;</td>') + '</tr>')
             tgroups.append((f'{title.split(", ")[0]}, {short}', vals))
-    # The page quotes the first machine's speedups.
-    speedup = {sc: results[machines[0]]['old'][sc] / results[machines[0]]['new'][sc] for sc, _ in TIMING}
+    # The text quotes the speedups of the machine it names.
+    speedup = {sc: results[TEXT_MACHINE]['old'][sc] / results[TEXT_MACHINE]['new'][sc] for sc, _ in TIMING}
     # One chart per machine, on the same scale, so the machines compare by eye.
     peak = max(results[m][c][sc] for m in machines for c in ('old', 'new') for sc, _ in TIMING if results[m][c].get(sc) is not None)
     perf_chart = '\n'.join(
@@ -1424,7 +1425,7 @@ def stage_html(force):
 <p>Unreal Engine instead sizes blur for 30 fps by default (<code>r.MotionBlur.TargetFPS</code>), whatever the frame rate: at 120 fps every frame is blurred as if the shutter stayed open for twice the frame’s own length (a 720&deg; shutter). Below, the runner over {SHUTTER_SPAN * 1000:.0f} ms, slowed down {round(round(SHUTTER_SPAN * 120) * SHUTTER_HOLD / SHUTTER_SPAN)}&times;. At 30 fps the two are the same. At 120 fps, Bevy’s blur covers a quarter as much motion, as each frame does, while the fixed blur keeps the 30 fps smear on four times as many frames.</p>
 <figure class="grid2"><video src="media/shutter.mp4" poster="media/shutter.jpg" controls loop muted playsinline preload="metadata"></video><figcaption>Left: Bevy with a 180&deg; shutter. Right: blur fixed at 30 fps. Top: 30 fps, each frame held while four 120 fps frames pass below.</figcaption></figure>
 <h2 id="perf">Performance</h2>
-<p>I measured the GPU time of the whole blur per frame in milliseconds (lower is better), at 2560&times;1440 on an M5 MacBook Air. Each value is the median over 400 frames, taking the lower of two runs. The new filter is shown at its defaults: half resolution, with velocity history. It skips pixels with no motion nearby, so it gains the most when little of the screen moves: {speedup['tracers']:.1f}&times; faster than the old filter on the tracers and {speedup['test']:.1f}&times; on the test scene. With the whole screen moving (tracking the jet) it is {speedup['jet_track']:.1f}&times; faster.</p>
+<p>I measured the GPU time of the whole blur per frame in milliseconds (lower is better), at 2560&times;1440. The speedups in the text are from an {TEXT_MACHINE}. Each value is the median over 400 frames, taking the lower of two runs. The new filter is shown at its defaults: half resolution, with velocity history. It skips pixels with no motion nearby, so it gains the most when little of the screen moves: {speedup['tracers']:.1f}&times; faster than the old filter on the tracers and {speedup['test']:.1f}&times; on the test scene. With the whole screen moving (tracking the jet) it is {speedup['jet_track']:.1f}&times; faster.</p>
 {perf_chart}
 <details class="tv"><summary>Table</summary><div class="tw"><table>
 <thead><tr><th>Scene</th><th>GPU</th><th>Old</th><th>New</th><th>Times faster than old</th></tr></thead>

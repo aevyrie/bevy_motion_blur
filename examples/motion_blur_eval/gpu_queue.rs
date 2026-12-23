@@ -9,7 +9,8 @@
 //!   renders, and released after about `RELEASE_AFTER` and at exit, each time once the GPU is idle.
 //!
 //! The queue is at `GPUQ_ADDR`, by default 127.0.0.1:47474. With none answering there, or with the
-//! GPU already locked around the process (`SURFACE_RC_GPU_LOCKED`), frames render unqueued.
+//! GPU already locked around the process (`SURFACE_RC_GPU_LOCKED`), frames render unqueued. If one
+//! answers at first and stops, the run ends.
 
 use bevy::prelude::*;
 use bevy::render::render_resource::{PipelineCache, PollType};
@@ -70,7 +71,7 @@ impl Plugin for GpuQueuePlugin {
     fn build(&self, app: &mut App) {
         let addr = daemon_addr();
         if addr.is_none() {
-            info!("no GPU queue: rendering unqueued");
+            warn!("no GPU queue: rendering unqueued");
         }
         let queue = GpuQueue(Arc::new(Shared {
             addr,
@@ -126,7 +127,8 @@ fn begin_frame(queue: Res<GpuQueue>, device: Res<RenderDevice>, mut last: Local<
         release(sh, &device, &mut slot);
     }
     if slot.is_none() {
-        *slot = acquire(sh);
+        // Carrying on without a slot would skew this run's timings and everyone else's.
+        *slot = Some(acquire(sh).expect("the GPU queue stopped answering"));
     }
 }
 
@@ -174,7 +176,6 @@ fn acquire(sh: &Shared) -> Option<Slot> {
         loop {
             line.clear();
             if reader.read_line(&mut line).ok()? == 0 {
-                warn!("the GPU queue closed the request: rendering unqueued");
                 return None;
             }
             let line = line.trim_end();

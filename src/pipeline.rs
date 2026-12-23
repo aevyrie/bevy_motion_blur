@@ -37,7 +37,7 @@ pub(crate) const PREPARED_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// frame. Rgba, because two-channel formats can't be written as storage on WebGPU.
 pub(crate) const HISTORY_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// Each 2x2 block's turn, from the velocity history: see `history_fit`. The same format as the
-/// history, whose binding the prepare pass fills with the turns' placeholder.
+/// history, whose output binding the prepare pass fills with a placeholder for the turns.
 pub(crate) const TURN_FORMAT: TextureFormat = HISTORY_FORMAT;
 /// The format of the half resolution blur: color, and linear depth in alpha.
 pub(crate) const HALF_RESOLUTION_BLUR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
@@ -117,9 +117,9 @@ impl MotionBlurPipeline {
                     texture_storage_2d(TILE_VELOCITY_FORMAT, StorageTextureAccess::WriteOnly),
                 ),
             );
-            // Last frame's motion, read, and this frame's, written for the next. Then each 2x2
-            // block's turn, written by the history fit and read by the prepare pass, each binding
-            // a placeholder in place of the other.
+            // The history fit reads the last frame's motion (15), and writes this frame's (16) and
+            // each 2x2 block's turn (17). The prepare pass reads both back (15 and 18). Each binds
+            // placeholders where it has nothing to read or write.
             let history = (
                 (15, texture_2d(float)),
                 (
