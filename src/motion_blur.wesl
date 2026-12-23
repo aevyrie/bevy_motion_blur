@@ -1336,11 +1336,10 @@ fn added_tap_weight(q: vec2<i32>, sample_step: f32) -> f32 {
     return saturate(1.0 - (tap_motion - 0.5) / sample_step);
 }
 
-/// One tap of the smoothing at half resolution: the blurred color if it lies on its own pixel's
-/// surface, and the blur it adds over the static pixel there.
+/// One tap of the smoothing at half resolution: the blurred color, and the blur it adds over the
+/// static pixel there.
 struct SmoothHalfTap {
     blurred: vec3<f32>,
-    on_surface: f32,
     added: vec3<f32>,
     added_weight: f32,
 }
@@ -1356,15 +1355,12 @@ fn smooth_half_tap(
     let q_prepared = textureLoad(prepared, q, 0);
     let uv = (vec2<f32>(q) / f32(RES_SCALE) + 0.5) / vec2<f32>(half_size);
     let tap = textureSampleLevel(half_resolution_blur, linear_sampler, uv, 0.0);
-    let on_surface = select(0.0, 1.0, abs(tap.a - q_prepared.z) < SOFT_DEPTH_EXTENT * q_prepared.z);
     var result: SmoothHalfTap;
-    result.blurred = tap.rgb * on_surface;
-    result.on_surface = on_surface;
-    // As at full resolution, the blur added over static pixels only comes from static pixels on the
-    // same surface.
+    result.blurred = tap.rgb;
+    // As at full resolution, the blur added over static pixels only comes from static pixels.
     // Read even where a fast pixel has no use for it: branching around the read made this pass slower.
     result.added = added_blur(tap.rgb, textureLoad(screen_texture, q, 0).rgb, center_color);
-    result.added_weight = on_surface * saturate(1.0 - (length(q_prepared.xy) - 0.5) / smooth_step);
+    result.added_weight = saturate(1.0 - (length(q_prepared.xy) - 0.5) / smooth_step);
     return result;
 }
 
@@ -1471,9 +1467,8 @@ fn upsample(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let half_size = vec2<i32>(textureDimensions(half_resolution_blur));
 
     // Smoothing along the motion, as at full resolution: the gather jitters its samples by up to
-    // one stratum along the blur, so averaging neighbors over one stratum to either side integrates
-    // the blur between samples. The blurred image is read with bilinear taps; a tap whose
-    // interpolated depth is not its own pixel's straddles a silhouette, and is left out.
+    // one stratum along the blur, so averaging neighbors over one stratum integrates the blur
+    // between samples. It is smoothed across silhouettes too, for the same reason as there.
     let smooth_v_max = textureLoad(neighbor_max_velocity, min(p / TILE_SIZE, tile_count - 1), 0).xy;
     let smooth_v_length = length(smooth_v_max);
     let smooth_samples = max(2u * settings.samples, 2u);
@@ -1481,16 +1476,19 @@ fn upsample(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let smooth_path = smoothing_path(center, smooth_v_max, smooth_v_length, smooth_n);
     let smooth_step = smooth_path.z;
     if smooth_step >= 1.5 {
-        // Blurred pixels are RES_SCALE apart, so taps closer than that read the same ones.
-        let radius = max(smooth_step, f32(RES_SCALE));
-        let taps = clamp(i32(radius / f32(2 * RES_SCALE)), 1, SMOOTH_TAPS);
+        // Blurred pixels are RES_SCALE apart, so taps closer than that read the same ones. Taps
+        // farther apart skip some, and the noise of the ones they skip stays in the image as grain.
+        // So the window is one stratum in all, half as wide as at full resolution, with no gaps.
+        let radius = max(0.5 * smooth_step, f32(RES_SCALE));
+        let taps = clamp(i32(ceil(radius / f32(RES_SCALE))), 1, SMOOTH_TAPS);
         var smooth_blurred = vec3(0.0);
         var smooth_weight = 0.0;
         var smooth_added = vec3(0.0);
         var smooth_added_weight = 0.0;
         for (var i = 0; i <= taps; i++) {
             let t = f32(i) / f32(taps);
-            let tent = 1.0 - t * 0.5;
+            // Trapezoid rule: the two ends are one stratum apart, so they share a weight.
+            let tent = select(1.0, 0.5, i == taps);
             // Taps come in mirrored pairs (the center counts once).
             let pair = select(1.0, 0.5, i == 0);
             let offsets = vec4<i32>(round(smoothing_offsets(smooth_path, t * radius)));
@@ -1500,25 +1498,23 @@ fn upsample(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             let plus = smooth_half_tap(p + offsets.xy, screen_size, half_size, smooth_step, center_color.rgb);
             let minus = smooth_half_tap(p + offsets.zw, screen_size, half_size, smooth_step, center_color.rgb);
             smooth_blurred += (plus.blurred + minus.blurred) * (tent * pair);
-            smooth_weight += (plus.on_surface + minus.on_surface) * (tent * pair);
+            smooth_weight += 2.0 * tent * pair;
             // A pair counts only as much as its weaker tap, so that the window stays centered at a
             // silhouette.
             let added_weight = tent * pair * min(plus.added_weight, minus.added_weight);
             smooth_added += (plus.added + minus.added) * added_weight;
             smooth_added_weight += 2.0 * added_weight;
         }
-        if smooth_weight > 0.0 {
-            smooth_blurred /= smooth_weight;
-            let smooth_keep_detail = saturate(1.0 - (length(center.xy) - 0.5) / smooth_step);
-            var smooth_static = center_color.rgb;
-            if smooth_added_weight > 0.0 {
-                smooth_static += smooth_added / smooth_added_weight;
-            } else {
-                smooth_static = smooth_blurred;
-            }
-            let smooth_color = mix(smooth_blurred, smooth_static, smooth_keep_detail);
-            return vec4(max(smooth_color, vec3(0.0)), center_color.a);
+        smooth_blurred /= smooth_weight;
+        let smooth_keep_detail = saturate(1.0 - (length(center.xy) - 0.5) / smooth_step);
+        var smooth_static = center_color.rgb;
+        if smooth_added_weight > 0.0 {
+            smooth_static += smooth_added / smooth_added_weight;
+        } else {
+            smooth_static = smooth_blurred;
         }
+        let smooth_color = mix(smooth_blurred, smooth_static, smooth_keep_detail);
+        return vec4(max(smooth_color, vec3(0.0)), center_color.a);
     }
 
     // Fast path: a moving pixel whose four nearest blurred pixels all lie on its own surface needs
