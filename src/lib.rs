@@ -672,29 +672,35 @@ pub fn motion_blur(
             .iter()
             .cloned(),
         );
-        if let Some((write, read)) = &textures.history {
-            prepare_entries.extend(
-                BindGroupEntries::with_indices((
-                    (15, &read.default_view),
-                    (16, &write.default_view),
-                ))
-                .iter()
-                .cloned(),
-            );
-        }
     }
-    // The history fit writes the turns that the prepare pass reads: each binds the placeholder in
-    // place of the other.
+    // The history fit reads the last frame's history and writes this frame's, and the turns. The
+    // prepare pass reads what it wrote, with a placeholder bound for the outputs.
     let mut history_fit_entries = prepare_entries.clone();
-    if let Some((turns, placeholder)) = &textures.turns {
-        for (entries, write, read) in [
-            (&mut history_fit_entries, turns, placeholder),
-            (&mut prepare_entries, placeholder, turns),
+    if let (Some((history, last_history)), Some((turns, placeholder))) =
+        (&textures.history, &textures.turns)
+    {
+        for (entries, read_history, write_history, write_turns, read_turns) in [
+            (
+                &mut history_fit_entries,
+                last_history,
+                history,
+                turns,
+                placeholder,
+            ),
+            (
+                &mut prepare_entries,
+                history,
+                placeholder,
+                placeholder,
+                turns,
+            ),
         ] {
             entries.extend(
                 BindGroupEntries::with_indices((
-                    (17, &write.default_view),
-                    (18, &read.default_view),
+                    (15, &read_history.default_view),
+                    (16, &write_history.default_view),
+                    (17, &write_turns.default_view),
+                    (18, &read_turns.default_view),
                 ))
                 .iter()
                 .cloned(),

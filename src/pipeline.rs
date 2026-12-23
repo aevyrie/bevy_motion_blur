@@ -36,8 +36,9 @@ pub(crate) const PREPARED_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// Each pixel's motion over the last frame in pixels (xy) and linear depth (z), kept for the next
 /// frame. Rgba, because two-channel formats can't be written as storage on WebGPU.
 pub(crate) const HISTORY_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
-/// Each 2x2 block's turn, from the velocity history: three pairs of half floats, see `pack_turn`.
-pub(crate) const TURN_FORMAT: TextureFormat = TextureFormat::Rgba32Uint;
+/// Each 2x2 block's turn, from the velocity history: see `history_fit`. The same format as the
+/// history, whose binding the prepare pass fills with the turns' placeholder.
+pub(crate) const TURN_FORMAT: TextureFormat = HISTORY_FORMAT;
 /// The format of the half resolution blur: color, and linear depth in alpha.
 pub(crate) const HALF_RESOLUTION_BLUR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// The format of the tile-resolution velocity textures.
@@ -129,7 +130,7 @@ impl MotionBlurPipeline {
                     17,
                     texture_storage_2d(TURN_FORMAT, StorageTextureAccess::WriteOnly),
                 ),
-                (18, texture_2d(TextureSampleType::Uint)),
+                (18, texture_2d(float)),
             );
             let entries = match (compute_prepare, camera_blur) {
                 (true, true) => BindGroupLayoutEntries::with_indices(

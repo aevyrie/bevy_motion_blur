@@ -120,9 +120,9 @@ struct PreviousViewUniforms {
 // Each 2x2 block's turn, from `history_fit`, as `pack_turn` packs it: written by that pass and
 // read by `prepare`. Each binds a placeholder in place of the other.
 @if(VELOCITY_HISTORY)
-@group(0) @binding(17) var turn_output: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(17) var turn_output: texture_storage_2d<rgba16float, write>;
 @if(VELOCITY_HISTORY)
-@group(0) @binding(18) var turns: texture_2d<u32>;
+@group(0) @binding(18) var turns: texture_2d<f32>;
 @if(COMPUTE_PREPARE)
 @group(0) @binding(11) var tile_max_output: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(12) var half_resolution_blur: texture_2d<f32>;
@@ -716,33 +716,13 @@ fn sinc(x: f32) -> f32 {
 // pass avoids reading the full resolution texture a second time.
 // -------------------------------------------------------------------------------------------------
 
+// The largest squared speed in the tile, as the bits of the float, which sort like the float does,
+// with the index of its pixel in place of the lowest 8 bits.
 @if(COMPUTE_PREPARE)
-var<workgroup> tile_velocity: array<vec2<f32>, 256>;
-// The curvature of the path of each tile's largest velocity.
-@if(VELOCITY_HISTORY)
-var<workgroup> tile_curvature: array<f32, 256>;
+var<workgroup> tile_fastest: atomic<u32>;
+// The complement of the bits of the smallest squared speed, so that it too is a maximum.
 @if(COMPUTE_PREPARE)
-var<workgroup> tile_min_length_squared: array<f32, 256>;
-
-/// A block's turn: the complex factor taking its corner pixel's motion to the velocity of its
-/// path (xy), and the path's curvature (z); with the corner's motion (xy) and linear depth (z), for
-/// the other pixels to tell whether they are on the same surface.
-@if(VELOCITY_HISTORY)
-struct Turn {
-    turn: vec3<f32>,
-    corner: vec3<f32>,
-}
-
-@if(VELOCITY_HISTORY)
-fn pack_turn(t: Turn) -> vec4<u32> {
-    return vec4(pack2x16float(t.turn.xy), pack2x16float(vec2(t.turn.z, t.corner.z)), pack2x16float(t.corner.xy), 0u);
-}
-
-@if(VELOCITY_HISTORY)
-fn unpack_turn(p: vec4<u32>) -> Turn {
-    let zw = unpack2x16float(p.y);
-    return Turn(vec3(unpack2x16float(p.x), zw.x), vec3(unpack2x16float(p.z), zw.y));
-}
+var<workgroup> tile_slowest: atomic<u32>;
 
 /// Pass 1a, with velocity history: fits the path of each 2x2 block's corner pixel from the history
 /// of the point under it, and stores the history for the next frame. The history is kept at half
@@ -770,7 +750,10 @@ fn history_fit(@builtin(global_invocation_id) global_id: vec3<u32>) {
             path_curvature(path),
         );
     }
-    textureStore(turn_output, vec2<i32>(global_id.xy), pack_turn(Turn(turn, motion)));
+    // The complex factor taking the corner pixel's motion to the velocity of its path (xy), and the
+    // path's curvature (z). The history just stored has the corner's motion and depth, for the
+    // other pixels to tell whether they are on the same surface.
+    textureStore(turn_output, vec2<i32>(global_id.xy), vec4(turn, 0.0));
 }
 
 /// The path of a pixel with `motion` (xy) and linear depth (z), from the turn of a 2x2 block's
@@ -786,10 +769,13 @@ fn block_path(coords: vec2<i32>, motion: vec3<f32>) -> Path {
     var turn = vec3(1.0, 0.0, 0.0);
     for (var i = 0; i < 4; i++) {
         let offset = vec2(i & 1, i >> 1u) * step;
-        let t = unpack_turn(textureLoad(turns, clamp(block + offset, vec2(0), size - 1), 0));
-        if abs(motion.z - t.corner.z) < 0.02 * motion.z
-            && length(motion.xy - t.corner.xy) < 0.1 * length(motion.xy) + 1.0 {
-            turn = t.turn;
+        let texel = clamp(block + offset, vec2(0), size - 1);
+        let block_turn = textureLoad(turns, texel, 0).xyz;
+        // Bound to this frame's history here, not the last's.
+        let corner = load_history(texel);
+        if abs(motion.z - corner.z) < 0.02 * motion.z
+            && length(motion.xy - corner.xy) < 0.1 * length(motion.xy) + 1.0 {
+            turn = block_turn;
             break;
         }
     }
@@ -828,40 +814,22 @@ fn prepare(
         curvature = packed.w;
         min_length_squared = dot(velocity, velocity);
     }
-    tile_velocity[local_index] = velocity;
-    @if(VELOCITY_HISTORY) {
-        tile_curvature[local_index] = curvature;
+    // The pipeline doesn't clear workgroup memory.
+    if local_index == 0u {
+        atomicStore(&tile_fastest, 0u);
+        atomicStore(&tile_slowest, 0u);
     }
-    tile_min_length_squared[local_index] = min_length_squared;
+    workgroupBarrier();
+    let length_bits = bitcast<u32>(dot(velocity, velocity));
+    let key = (length_bits & 0xffffff00u) | local_index;
+    atomicMax(&tile_fastest, key);
+    atomicMax(&tile_slowest, ~bitcast<u32>(min_length_squared));
     workgroupBarrier();
 
-    for (var stride = 128u; stride > 0u; stride >>= 1u) {
-        if local_index < stride {
-            let other = tile_velocity[local_index + stride];
-            if dot(other, other) > dot(tile_velocity[local_index], tile_velocity[local_index]) {
-                tile_velocity[local_index] = other;
-                @if(VELOCITY_HISTORY) {
-                    tile_curvature[local_index] = tile_curvature[local_index + stride];
-                }
-            }
-            tile_min_length_squared[local_index] = min(
-                tile_min_length_squared[local_index],
-                tile_min_length_squared[local_index + stride],
-            );
-        }
-        workgroupBarrier();
-    }
-
-    if local_index == 0u {
-        var max_curvature = 0.0;
-        @if(VELOCITY_HISTORY) {
-            max_curvature = tile_curvature[0];
-        }
-        textureStore(
-            tile_max_output,
-            vec2<i32>(workgroup_id.xy),
-            vec4(tile_velocity[0], sqrt(tile_min_length_squared[0]), max_curvature),
-        );
+    // The pixel with the largest velocity writes the tile's.
+    if atomicLoad(&tile_fastest) == key {
+        let slowest = sqrt(bitcast<f32>(~atomicLoad(&tile_slowest)));
+        textureStore(tile_max_output, vec2<i32>(workgroup_id.xy), vec4(velocity, slowest, curvature));
     }
 }
 
