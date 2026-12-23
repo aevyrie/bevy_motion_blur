@@ -68,6 +68,9 @@ const UPSAMPLE_RADIUS: f32 = 1.25 * f32(RES_SCALE);
 // Most taps on each side of the smoothing filter. It places one tap every few pixels: a small
 // bright object that only some of the gather samples hit needs many neighbors to average out.
 const SMOOTH_TAPS: i32 = 8;
+/// The same at half resolution, where the taps are a blurred pixel apart: enough for the longest
+/// blurs, which would otherwise leave gaps between them.
+const HALF_SMOOTH_TAPS: i32 = 16;
 
 struct MotionBlur {
     shutter_angle: f32,
@@ -939,25 +942,30 @@ fn scatter_vertex(@builtin(vertex_index) vertex_index: u32) -> ScatterOutput {
     return out;
 }
 
-/// The velocity that a scattered tile carries to the tile it covers.
-fn scattered_velocity(in: ScatterOutput) -> vec2<f32> {
-    var velocity = in.velocity;
+/// The velocity (xy) and curvature (z) of a motion, `offset` pixels away from where it is `velocity`
+/// and `curvature`. Something turning moves in a different direction at every point: along circles
+/// around the center `perpendicular(direction) / curvature` away. The speed is kept, because it is the
+/// largest nearby and sets how far to look for blur.
+fn motion_at(velocity: vec2<f32>, curvature: f32, offset: vec2<f32>) -> vec3<f32> {
     @if(CURVED_MOTION) {
-        // A turning path's direction changes along it: point the velocity along the path where it
-        // passes this tile, rather than where it left the source tile.
         let speed = length(velocity);
-        let along = dot(in.position.xy - in.source, velocity / max(speed, 1e-6)) * f32(TILE_SIZE);
-        let turn = clamp(in.curvature * along, -3.0, 3.0);
-        let c = cos(turn);
-        let s = sin(turn);
-        velocity = vec2(c * velocity.x - s * velocity.y, s * velocity.x + c * velocity.y);
+        let direction = velocity / max(speed, 1e-6) + curvature * vec2(-offset.y, offset.x);
+        // How much farther from the center of the circle this is. The circle is kept to at least a
+        // pixel in radius.
+        let scale = max(max(length(direction), abs(curvature)), 1e-6);
+        return vec3(direction * (speed / scale), curvature / scale);
     }
-    return velocity;
+    return vec3(velocity, 0.0);
+}
+
+/// The motion that a scattered tile carries to the tile it covers.
+fn scattered_motion(in: ScatterOutput) -> vec3<f32> {
+    return motion_at(in.velocity, in.curvature, (in.position.xy - in.source) * f32(TILE_SIZE));
 }
 
 @fragment
 fn scatter_fragment(in: ScatterOutput) -> @location(0) vec4<f32> {
-    return vec4(scattered_velocity(in), in.curvature, 1.0);
+    return vec4(scattered_motion(in), 1.0);
 }
 
 /// Samples follow the dominant velocity of their neighborhood, so the blur of anything moving
@@ -968,19 +976,28 @@ fn scatter_fragment(in: ScatterOutput) -> @location(0) vec4<f32> {
 /// themselves.
 @fragment
 fn cross_scatter_fragment(in: ScatterOutput) -> @location(0) vec4<f32> {
-    let velocity = scattered_velocity(in);
+    let motion = scattered_motion(in);
+    let velocity = motion.xy;
     let dominant = textureLoad(neighbor_max_velocity, vec2<i32>(in.position.xy), 0).xy;
     let dominant_length = length(dominant);
     let offset = abs(dominant.x * velocity.y - dominant.y * velocity.x) / max(dominant_length, 1e-6);
     if dominant_length >= 0.5 && offset < CROSS_MIN_OFFSET {
         discard;
     }
-    return vec4(velocity, in.curvature, 1.0);
+    return vec4(motion, 1.0);
 }
 
 // -------------------------------------------------------------------------------------------------
 // Pass 3: Gather
 // -------------------------------------------------------------------------------------------------
+
+/// The motion that a tile holds (see `motion_at`), at pixel `p`. One direction for the whole tile
+/// would send the samples of most of its pixels past something spinning next to them, and break the
+/// edge of its blur up into hairs.
+fn tile_motion_at(tile_data: vec4<f32>, tile: vec2<i32>, p: vec2<i32>) -> vec3<f32> {
+    let from_center = vec2<f32>(p - tile * TILE_SIZE) + 0.5 - 0.5 * f32(TILE_SIZE);
+    return motion_at(tile_data.xy, tile_data.z, from_center);
+}
 
 /// Whether a blur of radius `radius` reaches distance `t`, with a one pixel transition so that
 /// the edge of the blur is antialiased (Jimenez 2014).
@@ -1053,17 +1070,15 @@ fn interleaved_gradient_noise(p: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
-/// Two noise values in [0, 1) for this pixel and frame. Spatiotemporal blue noise is
-/// well distributed in both space and time, so it looks good on its own and converges quickly
-/// under TAA. Without the blue noise texture (a 1x1 placeholder), fall back to interleaved
-/// gradient noise, offset every frame by an additive recurrence so that each pixel cycles through
-/// well spread values over time.
+/// Two noise values in [0, 1) for this pixel and frame, the first to jitter samples along the blur
+/// and the second to pick a tile.
+///
+/// The first is interleaved gradient noise, offset every frame by an additive recurrence so that
+/// each pixel cycles through well spread values over time. The upsample averages it along lines, and
+/// along a line its values are evenly spread. Blue noise only is over an area: averaged along lines,
+/// every line would come out a little different, which shows as streaks. The second is
+/// spatiotemporal blue noise, or without that texture (a 1x1 placeholder), more of the same.
 fn sample_noise(p: vec2<i32>, screen_size: vec2<i32>) -> vec2<f32> {
-    let dimensions = textureDimensions(blue_noise);
-    if all(dimensions > vec2(1u)) {
-        let layer = view.frame_count % textureNumLayers(blue_noise);
-        return textureLoad(blue_noise, vec2<u32>(p) % dimensions, layer, 0).xy;
-    }
     // Per-frame offsets of the golden ratio (2^32 / phi) and, to decorrelate the second value,
     // sqrt(2) - 1, as wrapping 0.32 fixed point so they stay exact for any frame count.
     let offsets = vec2<f32>(
@@ -1075,7 +1090,13 @@ fn sample_noise(p: vec2<i32>, screen_size: vec2<i32>) -> vec2<f32> {
         interleaved_gradient_noise(pf),
         interleaved_gradient_noise(pf.yx + vec2(19.0, 47.0)),
     );
-    return fract(ign + offsets);
+    var noise = fract(ign + offsets);
+    let dimensions = textureDimensions(blue_noise);
+    if all(dimensions > vec2(1u)) {
+        let layer = view.frame_count % textureNumLayers(blue_noise);
+        noise.y = textureLoad(blue_noise, vec2<u32>(p) % dimensions, layer, 0).y;
+    }
+    return noise;
 }
 
 /// The point `distance` pixels (signed) along a path through the pixel that starts out along
@@ -1132,7 +1153,7 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let tile_noise = noise_pair.y;
 
     let tile = jittered_tile(p, tile_noise);
-    let neighborhood = textureLoad(neighbor_max_velocity, tile, 0);
+    let neighborhood = tile_motion_at(textureLoad(neighbor_max_velocity, tile, 0), tile, p);
     let v_max = neighborhood.xy;
     // Curvatures are only known with the velocity history: without it, sample along straight lines.
     var curvature_n = 0.0;
@@ -1189,7 +1210,7 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let v_c = center.xy;
     let v_c_length = max(length(v_c), 0.5);
     let center_moving = clamp((v_c_length - 0.5) / CENTER_DIRECTION_THRESHOLD, 0.0, 1.0);
-    let across = textureLoad(cross_neighbor_max_velocity, tile, 0);
+    let across = tile_motion_at(textureLoad(cross_neighbor_max_velocity, tile, 0), tile, p);
     let across_length = length(across.xy);
     let has_across = across_length >= 0.5;
     var w_p = select(vec2(-w_n.y, w_n.x), across.xy / max(across_length, 1e-6), has_across);
@@ -1368,16 +1389,21 @@ fn smooth_half_tap(
 /// along it in pixels (z), and its curvature (w).
 ///
 /// A pixel whose own blur is longer than a stratum along the dominant velocity is blurred along its
-/// own path, so it is smoothed along that. The dominant velocity is the same for a whole tile and
-/// straight, and would smear something spinning across its path, differently in every tile. Other
+/// own path, so it is smoothed along that. The dominant velocity can belong to something else. Other
 /// pixels mostly show the blur of something faster passing over them, which follows the dominant
 /// velocity.
-fn smoothing_path(center: vec4<f32>, v_max: vec2<f32>, v_max_length: f32, n: f32) -> vec4<f32> {
+fn smoothing_path(
+    center: vec4<f32>,
+    v_max: vec2<f32>,
+    v_max_length: f32,
+    curvature: f32,
+    n: f32,
+) -> vec4<f32> {
     let tile_step = 4.0 * v_max_length / n;
     let own_length = length(center.xy);
     // Without velocity history, the curvature is zero.
     return select(
-        vec4(v_max / v_max_length, tile_step, 0.0),
+        vec4(v_max / max(v_max_length, 1e-6), tile_step, curvature),
         vec4(center.xy / max(own_length, 1e-6), 4.0 * own_length / n, center.w),
         own_length - 0.5 >= tile_step,
     );
@@ -1408,10 +1434,12 @@ fn upsample(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         // The gather pass jitters its samples by up to one step along the blur, which turns
         // banding into noise. Neighbors along the direction of motion sampled at other offsets, so
         // averaging them over one step integrates the blur between the samples instead.
-        let v_max = textureLoad(neighbor_max_velocity, min(p / TILE_SIZE, tile_count - 1), 0).xy;
+        let tile = min(p / TILE_SIZE, tile_count - 1);
+        let tile_motion = tile_motion_at(textureLoad(neighbor_max_velocity, tile, 0), tile, p);
+        let v_max = tile_motion.xy;
         let v_max_length = length(v_max);
         let n = f32(gather_sample_count(v_max_length));
-        let path = smoothing_path(center, v_max, v_max_length, n);
+        let path = smoothing_path(center, v_max, v_max_length, tile_motion.z, n);
         // The width of one stratum of the gather's samples.
         let sample_step = path.z;
         if sample_step < 1.5 {
@@ -1469,18 +1497,20 @@ fn upsample(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     // Smoothing along the motion, as at full resolution: the gather jitters its samples by up to
     // one stratum along the blur, so averaging neighbors over one stratum integrates the blur
     // between samples. It is smoothed across silhouettes too, for the same reason as there.
-    let smooth_v_max = textureLoad(neighbor_max_velocity, min(p / TILE_SIZE, tile_count - 1), 0).xy;
+    let smooth_tile = min(p / TILE_SIZE, tile_count - 1);
+    let smooth_motion = tile_motion_at(textureLoad(neighbor_max_velocity, smooth_tile, 0), smooth_tile, p);
+    let smooth_v_max = smooth_motion.xy;
     let smooth_v_length = length(smooth_v_max);
     let smooth_samples = max(2u * settings.samples, 2u);
     let smooth_n = f32(min(smooth_samples, max(2u, 2u * u32(ceil(smooth_v_length * 0.5)))));
-    let smooth_path = smoothing_path(center, smooth_v_max, smooth_v_length, smooth_n);
+    let smooth_path = smoothing_path(center, smooth_v_max, smooth_v_length, smooth_motion.z, smooth_n);
     let smooth_step = smooth_path.z;
     if smooth_step >= 1.5 {
         // Blurred pixels are RES_SCALE apart, so taps closer than that read the same ones. Taps
         // farther apart skip some, and the noise of the ones they skip stays in the image as grain.
         // So the window is one stratum in all, half as wide as at full resolution, with no gaps.
         let radius = max(0.5 * smooth_step, f32(RES_SCALE));
-        let taps = clamp(i32(ceil(radius / f32(RES_SCALE))), 1, SMOOTH_TAPS);
+        let taps = clamp(i32(ceil(radius / f32(RES_SCALE))), 1, HALF_SMOOTH_TAPS);
         var smooth_blurred = vec3(0.0);
         var smooth_weight = 0.0;
         var smooth_added = vec3(0.0);
