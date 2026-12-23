@@ -1306,7 +1306,9 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             let q = clamp(sample_coords - vec2<i32>(round(vec2(-path.y, path.x) * miss)), vec2(0), screen_size - 1);
             let data = textureLoad(prepared, q, 0);
             path = sample_path(data);
-            miss = arc_miss(path, vec2<f32>(p - q));
+            // Something static there is not what moves over the pixel. Right beside the pixel it would
+            // count as the surface the pixel is on, and leave a seam around the object's outline.
+            miss = select(2.0, arc_miss(path, vec2<f32>(p - q)), length(data.xy) >= 0.5);
             front_color = textureLoad(screen_texture, q, 0).rgb;
             front_depth = data.z;
             front_length = max(length(data.xy), 0.5);
