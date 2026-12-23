@@ -1114,15 +1114,24 @@ fn along_path(direction: vec2<f32>, distance: f32, curvature: f32) -> vec2<f32> 
     return (direction * sin(a) + vec2(-direction.y, direction.x) * (1.0 - cos(a))) / curvature;
 }
 
-/// How far `q` is, in pixels, from the path through the origin that starts out along `direction` and
-/// turns by `curvature` radians per pixel: a circle of radius `r = 1 / curvature`, with its center
-/// at `c = r * perpendicular(direction)`. That is `|q - c| - r`, written as
+/// The direction (xy) and curvature (z) of the path of a pixel of `prepared`.
+fn sample_path(data: vec4<f32>) -> vec3<f32> {
+    var curvature = 0.0;
+    @if(CURVED_MOTION) {
+        curvature = data.w;
+    }
+    return vec3(data.xy / max(length(data.xy), 1e-6), curvature);
+}
+
+/// How far `q` is, in pixels, from the path through the origin that starts out along `path.xy` and
+/// turns by `path.z` radians per pixel (see `sample_path`), negative on the side of
+/// `perpendicular(path.xy)`: a circle of radius `r = 1 / curvature`, with its center at
+/// `c = r * perpendicular(direction)`. That is `|q - c| - r`, written as
 /// `(|q|^2 - 2 dot(q, c)) / (|q - c| + r)` and scaled by the curvature, so that it holds down to a
 /// straight line, without a branch or dividing by the curvature.
-fn arc_distance(direction: vec2<f32>, curvature: f32, q: vec2<f32>) -> f32 {
-    let perpendicular = vec2(-direction.y, direction.x);
-    return abs(curvature * dot(q, q) - 2.0 * dot(q, perpendicular))
-        / (length(curvature * q - perpendicular) + 1.0);
+fn arc_miss(path: vec3<f32>, q: vec2<f32>) -> f32 {
+    let perpendicular = vec2(-path.y, path.x);
+    return (path.z * dot(q, q) - 2.0 * dot(q, perpendicular)) / (length(path.z * q - perpendicular) + 1.0);
 }
 
 /// The gather pass's output alpha. At half resolution it carries the blurred pixel's linear depth,
@@ -1269,11 +1278,6 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         let v_s = sample_data.xy;
         let v_s_length = max(length(v_s), 0.5);
         let sample_color = textureLoad(screen_texture, sample_coords, 0).rgb;
-        var curvature_s = 0.0;
-        @if(CURVED_MOTION) {
-            curvature_s = sample_data.w;
-        }
-
         // How much the sample is in front of the center pixel, or behind it. These add up to one,
         // and are both one half at the same depth.
         let foreground = depth_in_front(center_depth, sample_data.z);
@@ -1286,14 +1290,29 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         // bright object moving mostly sideways, sampled from a static pixel above it, still gets a
         // small weight, and its brightness turns that into a visible smear perpendicular to its
         // motion. Instead, measure how far the center lies from the line the sample sweeps along.
-        let sample_direction = v_s / max(length(v_s), 1e-6);
-        // Some slack grows with the distance, for motion that differs across an object: a car turning
-        // a few degrees, or something tumbling, whose blur has a ragged edge without it. A curved path
-        // follows the sample's actual motion, so it needs less, and more would put a fringe around
-        // the rim of a spinning disc seen at an angle.
-        let slack = select(0.1, 0.04, abs(curvature_s) > 1e-4);
-        let w_b = saturate(2.0 - arc_distance(sample_direction, curvature_s, vec2<f32>(p - sample_coords))
-            / (1.0 + slack * sample_distance));
+        //
+        // The samples follow one direction, and across something turning or tumbling the motion
+        // differs from it, so the sample's own path can miss the pixel while that of a point next to
+        // it on the same object passes over it. Move a sample that misses sideways by that much and
+        // look again. Accepting near misses instead would spread the object past its edge, where
+        // there is no such point: a fringe around the rim of a spinning disc.
+        var path = sample_path(sample_data);
+        var miss = arc_miss(path, vec2<f32>(p - sample_coords));
+        var front_color = sample_color;
+        var front_depth = sample_data.z;
+        var front_length = v_s_length;
+        var front_distance = sample_distance;
+        if abs(miss) > 1.0 && length(v_s) >= 0.5 && sample_distance <= v_s_length + 1.0 {
+            let q = clamp(sample_coords - vec2<i32>(round(vec2(-path.y, path.x) * miss)), vec2(0), screen_size - 1);
+            let data = textureLoad(prepared, q, 0);
+            path = sample_path(data);
+            miss = arc_miss(path, vec2<f32>(p - q));
+            front_color = textureLoad(screen_texture, q, 0).rgb;
+            front_depth = data.z;
+            front_length = max(length(data.xy), 0.5);
+            front_distance = length(vec2<f32>(p - q));
+        }
+        let w_b = saturate(2.0 - abs(miss));
 
         // A sample in front counts if its own blur reaches the center pixel. A sample behind counts
         // if the center pixel's blur reaches it, revealing the background behind the center.
@@ -1307,16 +1326,16 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         // center from right beside it, and is then the surface the center is on, half "in front"
         // at the same depth. Weighted up too, it would darken the blur of a bright object just
         // outside its silhouette, leaving a seam along the outline it has at the shutter's middle.
-        let density = mix(1.0, min(extent / v_s_length, 4.0), saturate(v_s_length - 0.5));
-        let front = foreground * reaches(sample_distance, v_s_length) * w_b * density;
+        let density = mix(1.0, min(extent / front_length, 4.0), saturate(front_length - 0.5));
+        let front = depth_in_front(center_depth, front_depth) * reaches(front_distance, front_length) * w_b * density;
         // Behind, the sample shows through only where the center pixel's own path crosses it. On
         // something spinning, that path circles inside the object's outline, which never moves,
         // so what is behind it is never revealed: tested by direction and reach alone, the ground
         // behind a spinning wheel shows through it.
-        let on_center_path = mix(1.0, saturate(2.0 - arc_distance(center_direction, curvature_c, vec2<f32>(sample_coords - p))
+        let on_center_path = mix(1.0, saturate(2.0 - abs(arc_miss(vec3(center_direction, curvature_c), vec2<f32>(sample_coords - p)))
             / (1.0 + 0.1 * sample_distance)), center_moving);
         let behind = background * reaches(sample_distance, v_c_length) * w_a * on_center_path;
-        foreground_sum += sample_color * front;
+        foreground_sum += front_color * front;
         foreground_weight += front;
         foreground_coverage += select(vec2(front, 0.0), vec2(0.0, front), along_center);
         background_sum += sample_color * behind;
