@@ -73,6 +73,7 @@ enum Scene {
     /// Flat, unlit shapes under an orthographic camera: 2D motion graphics.
     Motion,
     /// A disc with a polar checker spinning at a constant `MB_SPIN` degrees a frame (default 12),
+    /// or from rest, gaining `MB_SPIN_UP` degrees a frame every second,
     /// under an orthographic camera: shows whether blur follows arcs or runs off along chords.
     Disc,
     /// A 1975 Porsche 911 accelerating from a standstill down a straight, filmed by a camera
@@ -2942,6 +2943,8 @@ enum Graphic {
     /// Turns about its own center at a constant rate, in radians per second, in a plane tilted
     /// away from the camera about the horizontal by the last value, in radians.
     Turn(Vec3, f32, f32),
+    /// Like `Turn`, but from rest, with a constant acceleration in radians per second squared.
+    TurnUp(Vec3, f32, f32),
 }
 
 /// A disc with a polar checker (16 sectors by 6 rings) and one thin red spoke, spinning at a
@@ -3010,7 +3013,10 @@ fn spawn_disc(
             ..default()
         })),
         Transform::from_translation(center),
-        Graphic::Turn(center, degrees.to_radians() * 60.0, tilt),
+        match std::env::var("MB_SPIN_UP").ok().and_then(|v| v.parse::<f32>().ok()) {
+            Some(gain) => Graphic::TurnUp(center, gain.to_radians() * 60.0, tilt),
+            None => Graphic::Turn(center, degrees.to_radians() * 60.0, tilt),
+        },
     ));
 }
 
@@ -3131,6 +3137,12 @@ fn animate_motion_graphics(clock: Res<Clock>, mut shapes: Query<(&Graphic, &mut 
         *transform = match *graphic {
             Graphic::Turn(center, speed, tilt) => Transform::from_translation(center)
                 .with_rotation(Quat::from_rotation_x(tilt) * Quat::from_rotation_z(speed * t)),
+            Graphic::TurnUp(center, acceleration, tilt) => {
+                Transform::from_translation(center).with_rotation(
+                    Quat::from_rotation_x(tilt)
+                        * Quat::from_rotation_z((0.5 * acceleration * t * t) % TAU),
+                )
+            }
             Graphic::Spin(hub, angle) => {
                 // Blades are capsules along y; push each out from the hub along its own axis.
                 // Spins up from rest to PEAK and back down twice per MOTION_LOOP: the speed goes
