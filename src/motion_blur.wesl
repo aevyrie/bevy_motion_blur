@@ -553,13 +553,16 @@ fn turning_path(
                         theta,
                     );
                     // Depths from the wrong surface, at a silhouette, can put the circle anywhere:
-                    // only trust it where it moves about as fast as the motion vector says, and the
-                    // same way. A wild velocity would become its whole tile's, and blur its
-                    // neighbors along it. Loosely: on a circle seen at 70 degrees, the speed on
-                    // screen varies threefold around it.
+                    // only trust it where it moves about as fast as the motion vector says. A wild
+                    // velocity would become its whole tile's, and blur its neighbors along it.
+                    // Loosely: on a circle seen at 70 degrees, the speed on screen varies threefold
+                    // around it. Not by direction: the motion vector is the chord of the whole last
+                    // frame's turn, which on a circle seen at an angle can point more than 90
+                    // degrees away from where the point is heading now, from a turn of 106 degrees
+                    // seen at 60 degrees, and of 40 seen at 80.
                     let chord = length(motion) * half_exposure;
                     let speed = length(path.a);
-                    if speed > 0.3 * chord && speed < 3.3 * chord && dot(path.a, motion) > 0.0 {
+                    if speed > 0.3 * chord && speed < 3.3 * chord {
                         return path;
                     }
                 }
