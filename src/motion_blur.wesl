@@ -1569,16 +1569,18 @@ fn upsample(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         let stratum = 4.0 / smooth_n;
         let center_reach = smoothing_reach(center.xy, smooth_path.xy, stratum);
         let taps = clamp(i32(ceil(radius / f32(RES_SCALE))), 1, HALF_SMOOTH_TAPS);
-        var smooth_blurred = vec3(0.0);
-        var smooth_weight = 0.0;
-        var smooth_added = vec3(0.0);
-        var smooth_added_weight = 0.0;
-        for (var i = 0; i <= taps; i++) {
+        // The center tap, mostly from what is already loaded. The others come in mirrored pairs.
+        let center_uv = (vec2<f32>(p) / f32(RES_SCALE) + 0.5) / vec2<f32>(half_size);
+        let center_blurred = textureSampleLevel(half_resolution_blur, linear_sampler, center_uv, 0.0).rgb;
+        let center_added_weight = saturate(1.0 - (length(center.xy) - 0.5) / smooth_step);
+        var smooth_blurred = center_blurred;
+        var smooth_weight = 1.0;
+        var smooth_added = added_blur(center_blurred, center_color.rgb, center_color.rgb) * center_added_weight;
+        var smooth_added_weight = center_added_weight;
+        for (var i = 1; i <= taps; i++) {
             let t = f32(i) / f32(taps);
             // Trapezoid rule: the two ends are one stratum apart, so they share a weight.
             let tent = select(1.0, 0.5, i == taps);
-            // Taps come in mirrored pairs (the center counts once).
-            let pair = select(1.0, 0.5, i == 0);
             let offsets = vec4<i32>(round(smoothing_offsets(smooth_path, t * radius)));
             // The two taps of the pair, written out rather than in a loop over an array: an array
             // indexed in a loop can end up in slow per-thread memory, which slows this whole pass,
@@ -1589,11 +1591,11 @@ fn upsample(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
                 center.z, plus.depth, t * radius);
             let minus_weight = smoothing_weight(center_reach, smoothing_reach(minus.motion, smooth_path.xy, stratum),
                 center.z, minus.depth, t * radius);
-            smooth_blurred += (plus.blurred * plus_weight + minus.blurred * minus_weight) * (tent * pair);
-            smooth_weight += (plus_weight + minus_weight) * (tent * pair);
+            smooth_blurred += (plus.blurred * plus_weight + minus.blurred * minus_weight) * tent;
+            smooth_weight += (plus_weight + minus_weight) * tent;
             // A pair counts only as much as its weaker tap, so that the window stays centered at a
             // silhouette.
-            let added_weight = tent * pair * min(plus.added_weight, minus.added_weight);
+            let added_weight = tent * min(plus.added_weight, minus.added_weight);
             smooth_added += (plus.added + minus.added) * added_weight;
             smooth_added_weight += 2.0 * added_weight;
         }
