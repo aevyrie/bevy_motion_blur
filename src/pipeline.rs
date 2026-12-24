@@ -39,7 +39,7 @@ pub(crate) const HISTORY_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// Each 2x2 block's turn, from the velocity history: see `history_fit`. The same format as the
 /// history, whose output binding the prepare pass fills with a placeholder for the turns.
 pub(crate) const TURN_FORMAT: TextureFormat = HISTORY_FORMAT;
-/// The format of the half resolution blur: color, and linear depth in alpha.
+/// The format of the half resolution blur: color, and coverage in alpha, whatever the view's format.
 pub(crate) const HALF_RESOLUTION_BLUR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// The format of the tile-resolution velocity textures.
 pub(crate) const TILE_VELOCITY_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
@@ -61,6 +61,8 @@ pub struct MotionBlurPipeline {
     pub(crate) scatter_layout: BindGroupLayoutDescriptor,
     pub(crate) cross_scatter_layout: BindGroupLayoutDescriptor,
     pub(crate) gather_layout: BindGroupLayoutDescriptor,
+    /// Shared by the two smoothing passes.
+    pub(crate) smooth_layout: BindGroupLayoutDescriptor,
     pub(crate) upsample_layout: BindGroupLayoutDescriptor,
     pub(crate) fullscreen_shader: FullscreenShader,
     pub(crate) shader: Handle<Shader>,
@@ -223,8 +225,8 @@ impl MotionBlurPipeline {
                     ),
                 ),
             ),
-            upsample_layout: BindGroupLayoutDescriptor::new(
-                "motion_blur_upsample_layout",
+            smooth_layout: BindGroupLayoutDescriptor::new(
+                "motion_blur_smooth_layout",
                 &BindGroupLayoutEntries::with_indices(
                     ShaderStages::FRAGMENT,
                     (
@@ -234,6 +236,26 @@ impl MotionBlurPipeline {
                         (7, texture_2d(float)),
                         (
                             12,
+                            texture_2d(TextureSampleType::Float { filterable: true }),
+                        ),
+                        (14, sampler(SamplerBindingType::Filtering)),
+                    ),
+                ),
+            ),
+            upsample_layout: BindGroupLayoutDescriptor::new(
+                "motion_blur_upsample_layout",
+                &BindGroupLayoutEntries::with_indices(
+                    ShaderStages::FRAGMENT,
+                    (
+                        (3, texture_2d(float)),
+                        (5, texture_2d(float)),
+                        (7, texture_2d(float)),
+                        (
+                            12,
+                            texture_2d(TextureSampleType::Float { filterable: true }),
+                        ),
+                        (
+                            20,
                             texture_2d(TextureSampleType::Float { filterable: true }),
                         ),
                         (14, sampler(SamplerBindingType::Filtering)),
@@ -320,6 +342,8 @@ pub enum MotionBlurPass {
     Gather,
     /// Blurs one pixel of every 2x2 block of the image, into a half resolution target.
     HalfResolutionGather,
+    /// Smooths the sampling noise of the half resolution blur along the direction of motion.
+    HalfResolutionSmooth,
     /// Fills in the full resolution image from the half resolution blur.
     Upsample,
     /// Smooths the sampling noise of the full resolution blur along the direction of motion.
@@ -410,7 +434,6 @@ impl SpecializedRenderPipeline for MotionBlurPipeline {
         let shader_defs: Vec<ShaderDefVal> = match key.pass {
             MotionBlurPass::Prepare => key.prepare.shader_defs(),
             MotionBlurPass::HalfResolutionGather => vec!["HALF_RESOLUTION".into()],
-            MotionBlurPass::Smooth => vec!["SMOOTH".into()],
             _ => vec![],
         };
         let mut shader_defs = shader_defs;
@@ -421,7 +444,7 @@ impl SpecializedRenderPipeline for MotionBlurPipeline {
             shader_defs.push("WEBGL2".into()); // TEMP-MB: exercise the WebGL2 fallback natively
         }
         if super::res_scale() == 4 // TEMP-MB
-            && matches!(key.pass, MotionBlurPass::HalfResolutionGather | MotionBlurPass::Upsample)
+            && matches!(key.pass, MotionBlurPass::HalfResolutionGather | MotionBlurPass::HalfResolutionSmooth | MotionBlurPass::Upsample)
         {
             shader_defs.push("QUARTER_RESOLUTION".into());
         }
@@ -510,18 +533,35 @@ impl SpecializedRenderPipeline for MotionBlurPipeline {
                 "gather",
                 key.target_format,
             ),
-            // The half resolution blur keeps each blurred pixel's linear depth in its alpha, for
-            // the upsample, so it needs a float format whatever the view's.
             MotionBlurPass::HalfResolutionGather => fullscreen(
                 "motion_blur_gather_pipeline",
                 &self.gather_layout,
                 "gather",
                 HALF_RESOLUTION_BLUR_FORMAT,
             ),
-            MotionBlurPass::Upsample | MotionBlurPass::Smooth => fullscreen(
+            MotionBlurPass::HalfResolutionSmooth => {
+                let mut descriptor = fullscreen(
+                    "motion_blur_smooth_pipeline",
+                    &self.smooth_layout,
+                    "smooth_half",
+                    HALF_RESOLUTION_BLUR_FORMAT,
+                );
+                // It writes two targets, see `SmoothedBlur` in the shader.
+                if let Some(fragment) = &mut descriptor.fragment {
+                    fragment.targets.push(fragment.targets[0].clone());
+                }
+                descriptor
+            }
+            MotionBlurPass::Upsample => fullscreen(
                 "motion_blur_upsample_pipeline",
                 &self.upsample_layout,
-                "upsample",
+                "upscale",
+                key.target_format,
+            ),
+            MotionBlurPass::Smooth => fullscreen(
+                "motion_blur_smooth_pipeline",
+                &self.smooth_layout,
+                "smooth_full",
                 key.target_format,
             ),
         }
@@ -554,6 +594,8 @@ pub struct MotionBlurPipelineIds {
     /// [`ReconstructionMotionBlur::half_resolution`](crate::ReconstructionMotionBlur::half_resolution),
     /// otherwise a smoothing pass. `None` when neither runs.
     pub upsample: Option<CachedRenderPipelineId>,
+    /// Smooths the half resolution blur before the upsample.
+    pub half_smooth: Option<CachedRenderPipelineId>,
 }
 
 pub(crate) fn prepare_motion_blur_pipelines(
@@ -626,6 +668,7 @@ pub(crate) fn prepare_motion_blur_pipelines(
             } else {
                 MotionBlurPass::Gather
             }),
+            half_smooth: half_resolution.then(|| specialize(MotionBlurPass::HalfResolutionSmooth)),
             upsample: if half_resolution {
                 Some(specialize(MotionBlurPass::Upsample))
             } else if std::env::var("MB_NO_SMOOTH").is_err() {

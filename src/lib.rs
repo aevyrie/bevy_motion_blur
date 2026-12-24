@@ -305,6 +305,8 @@ pub struct MotionBlurTextures {
     /// The output of the gather pass, before the upsample or smoothing pass writes the final
     /// image. Half resolution with [`ReconstructionMotionBlur::half_resolution`].
     gather_output: Option<CachedTexture>,
+    /// The half resolution blur after smoothing: `SmoothedBlur` in the shader.
+    smoothed: Option<[CachedTexture; 2]>,
 }
 
 /// Adds support for per-object motion blur to the app. See [`ReconstructionMotionBlur`] for
@@ -356,6 +358,8 @@ impl Plugin for ReconstructionMotionBlurPlugin {
             render_app,
             if std::env::var("MB_NO_SMOOTH").is_ok() && std::env::var("MB_HALFRES").is_err() {
                 &["prepare", "scatter", "gather"]
+            } else if std::env::var("MB_HALFRES").is_ok() {
+                &["prepare", "scatter", "gather", "smooth", "upsample"]
             } else {
                 &["prepare", "scatter", "gather", "upsample"]
             },
@@ -482,6 +486,20 @@ fn prepare_motion_blur_textures(
                 TextureUsages::RENDER_ATTACHMENT,
             ),
             tile_count,
+            smoothed: (settings.half_resolution != 0).then(|| {
+                ["motion_blur_smoothed", "motion_blur_smoothed_layer"].map(|label| {
+                    texture(
+                        label,
+                        pipeline::HALF_RESOLUTION_BLUR_FORMAT,
+                        Extent3d {
+                            width: size.width.div_ceil(res_scale()),
+                            height: size.height.div_ceil(res_scale()),
+                            depth_or_array_layers: 1,
+                        },
+                        TextureUsages::RENDER_ATTACHMENT,
+                    )
+                })
+            }),
             gather_output: {
                 let half = settings.half_resolution != 0;
                 (half || std::env::var("MB_NO_SMOOTH").is_err()).then(|| {
@@ -612,6 +630,13 @@ pub fn motion_blur(
             };
             PreparePipelines::Fragment { prepare, tile_max }
         }
+    };
+    let half_smooth_pipeline = match pipeline_ids.half_smooth {
+        Some(id) => match pipeline_cache.get_render_pipeline(id) {
+            Some(pipeline) => Some(pipeline),
+            None => return,
+        },
+        None => None,
     };
     let upsample_pipeline = match pipeline_ids.upsample {
         Some(id) => match pipeline_cache.get_render_pipeline(id) {
@@ -931,14 +956,16 @@ pub fn motion_blur(
         pass_span.end(&mut render_pass);
     }
 
-    // Pass 4: fill in the full resolution image, upsampling a half resolution blur or smoothing the
-    // sampling noise of a full resolution one.
-    if let (Some(gather_output), Some(upsample_pipeline)) =
-        (&textures.gather_output, upsample_pipeline)
-    {
-        let upsample_bind_group = render_device.create_bind_group(
-            Some("motion_blur_upsample_bind_group"),
-            &pipeline_cache.get_bind_group_layout(&motion_blur_pipeline.upsample_layout),
+    // Pass 4: smooth the sampling noise of the blur. At full resolution, that is the final image. At
+    // half resolution, the smoothing runs there too, and then the result is upscaled.
+    if let (Some(gather_output), Some([blurred, layer]), Some(half_smooth_pipeline)) = (
+        &textures.gather_output,
+        &textures.smoothed,
+        half_smooth_pipeline,
+    ) {
+        let bind_group = render_device.create_bind_group(
+            Some("motion_blur_smooth_bind_group"),
+            &pipeline_cache.get_bind_group_layout(&motion_blur_pipeline.smooth_layout),
             &BindGroupEntries::with_indices((
                 (1, settings_binding.clone()),
                 (3, post_process.source),
@@ -949,16 +976,76 @@ pub fn motion_blur(
             )),
         );
         let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some("motion_blur_smooth"),
+            color_attachments: &[
+                Some(color_attachment(&blurred.default_view)),
+                Some(color_attachment(&layer.default_view)),
+            ],
+            depth_stencil_attachment: None,
+            timestamp_writes: gpu_timing::tw(&mb_stamps, 3), // TEMP-MB-TIMING (was None)
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let pass_span = diagnostics.pass_span(&mut render_pass, "motion_blur_smooth");
+        render_pass.set_render_pipeline(half_smooth_pipeline);
+        render_pass.set_bind_group(0, &bind_group, &[settings_index.index()]);
+        render_pass.draw(0..3, 0..1);
+        pass_span.end(&mut render_pass);
+    }
+    if let (Some([blurred, layer]), Some(upsample_pipeline)) =
+        (&textures.smoothed, upsample_pipeline)
+    {
+        let bind_group = render_device.create_bind_group(
+            Some("motion_blur_upsample_bind_group"),
+            &pipeline_cache.get_bind_group_layout(&motion_blur_pipeline.upsample_layout),
+            &BindGroupEntries::with_indices((
+                (3, post_process.source),
+                (5, &textures.neighbor_max.default_view),
+                (7, &textures.prepared.default_view),
+                (12, &blurred.default_view),
+                (20, &layer.default_view),
+                (14, &motion_blur_pipeline.linear_sampler),
+            )),
+        );
+        let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some("motion_blur_upsample"),
+            color_attachments: &[Some(color_attachment(post_process.destination))],
+            depth_stencil_attachment: None,
+            timestamp_writes: gpu_timing::tw(&mb_stamps, 4), // TEMP-MB-TIMING (was None)
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let pass_span = diagnostics.pass_span(&mut render_pass, "motion_blur_upsample");
+        render_pass.set_render_pipeline(upsample_pipeline);
+        render_pass.set_bind_group(0, &bind_group, &[]);
+        render_pass.draw(0..3, 0..1);
+        pass_span.end(&mut render_pass);
+    } else if let (Some(gather_output), Some(smooth_pipeline)) =
+        (&textures.gather_output, upsample_pipeline)
+    {
+        let bind_group = render_device.create_bind_group(
+            Some("motion_blur_smooth_bind_group"),
+            &pipeline_cache.get_bind_group_layout(&motion_blur_pipeline.smooth_layout),
+            &BindGroupEntries::with_indices((
+                (1, settings_binding.clone()),
+                (3, post_process.source),
+                (5, &textures.neighbor_max.default_view),
+                (7, &textures.prepared.default_view),
+                (12, &gather_output.default_view),
+                (14, &motion_blur_pipeline.linear_sampler),
+            )),
+        );
+        let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some("motion_blur_smooth"),
             color_attachments: &[Some(color_attachment(post_process.destination))],
             depth_stencil_attachment: None,
             timestamp_writes: gpu_timing::tw(&mb_stamps, 3), // TEMP-MB-TIMING (was None)
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let pass_span = diagnostics.pass_span(&mut render_pass, "motion_blur_upsample");
-        render_pass.set_render_pipeline(upsample_pipeline);
-        render_pass.set_bind_group(0, &upsample_bind_group, &[settings_index.index()]);
+        let pass_span = diagnostics.pass_span(&mut render_pass, "motion_blur_smooth");
+        render_pass.set_render_pipeline(smooth_pipeline);
+        render_pass.set_bind_group(0, &bind_group, &[settings_index.index()]);
         render_pass.draw(0..3, 0..1);
         pass_span.end(&mut render_pass);
     }
