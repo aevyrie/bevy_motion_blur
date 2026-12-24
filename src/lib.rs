@@ -877,7 +877,7 @@ pub fn motion_blur(
     }
 
     // Pass 3: blur.
-    // Spatiotemporal blue noise jitters the samples. Without the `bluenoise_texture` feature this
+    // Spatiotemporal blue noise picks the tiles. Without the `bluenoise_texture` feature this
     // is a 1x1 placeholder, and the shader falls back to interleaved gradient noise.
     let Some(blue_noise) = images.get(&blue_noise.texture) else {
         return;

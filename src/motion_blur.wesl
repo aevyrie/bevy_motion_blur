@@ -1134,33 +1134,48 @@ fn interleaved_gradient_noise(p: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
-/// Two noise values in [0, 1) for this pixel and frame, the first to jitter samples along the blur
-/// and the second to pick a tile.
-///
-/// The first is interleaved gradient noise, offset every frame by an additive recurrence so that
-/// each pixel cycles through well spread values over time. The smoothing averages it along lines, and
-/// along a line its values are evenly spread. Blue noise only is over an area: averaged along lines,
-/// every line would come out a little different, which shows as streaks. The second is
-/// spatiotemporal blue noise, or without that texture (a 1x1 placeholder), more of the same.
-fn sample_noise(p: vec2<i32>, screen_size: vec2<i32>) -> vec2<f32> {
-    // Per-frame offsets of the golden ratio (2^32 / phi) and, to decorrelate the second value,
-    // sqrt(2) - 1, as wrapping 0.32 fixed point so they stay exact for any frame count.
-    let offsets = vec2<f32>(
-        vec2(view.frame_count * 2654435769u, view.frame_count * 1779033704u) >> vec2(8u),
-    ) * (1.0 / 16777216.0);
-    let pf = vec2<f32>(p);
-    // The second value reads the noise transposed and shifted, so it is not a copy of the first.
-    let ign = vec2(
-        interleaved_gradient_noise(pf),
-        interleaved_gradient_noise(pf.yx + vec2(19.0, 47.0)),
-    );
-    var noise = fract(ign + offsets);
+/// The fraction of `multiplier * frame / 2^32`: an additive recurrence, which cycles through well
+/// spread values over time. In wrapping integers, so that it stays exact for any frame count.
+fn frame_offset(multiplier: u32) -> f32 {
+    return f32((view.frame_count * multiplier) >> 8u) * (1.0 / 16777216.0);
+}
+
+/// Noise in [0, 1) that picks a tile (see `jittered_tile`): spatiotemporal blue noise, or without
+/// that texture (a 1x1 placeholder), interleaved gradient noise.
+fn tile_noise(p: vec2<i32>) -> f32 {
     let dimensions = textureDimensions(blue_noise);
     if all(dimensions > vec2(1u)) {
         let layer = view.frame_count % textureNumLayers(blue_noise);
-        noise.y = textureLoad(blue_noise, vec2<u32>(p) % dimensions, layer, 0).y;
+        return textureLoad(blue_noise, vec2<u32>(p) % dimensions, layer, 0).y;
     }
-    return noise;
+    return fract(interleaved_gradient_noise(vec2<f32>(p)) + frame_offset(1779033704u));
+}
+
+/// Noise in [0, 1) that jitters the samples along the blur, for a pixel that is smoothed along
+/// `direction`.
+///
+/// The smoothing averages a short line of pixels, so what matters is how evenly the values along
+/// that line are spread. No single pattern is even along every line: interleaved gradient noise
+/// hardly changes from pixel to pixel along some, and alternates between two values along others.
+/// Every such line is off by a different amount, which combs the edges of anything that spins,
+/// since its blur runs in every direction. So the pattern is picked by direction, from three that
+/// advance by a well spread amount per pixel along the blur. They also differ between neighboring
+/// lines: where the values only change along the blur, what the smoothing leaves lines up into
+/// stripes across it.
+fn sample_noise(p: vec2<f32>, direction: vec2<f32>) -> f32 {
+    let d = abs(direction);
+    let slope = min(d.x, d.y) / max(max(d.x, d.y), 1e-6);
+    let side = select(-1.0, 1.0, direction.x * direction.y > 0.0);
+    // By the golden ratio (0.618) from pixel to pixel along the rows or columns, and likewise along
+    // the diagonal (0.5 + 0.118).
+    let straight = select(vec2(0.5, 0.618034), vec2(0.618034, 0.5), d.x > d.y);
+    let diagonal = vec2(0.5, 0.118034 * side);
+    // Halfway between those, neither is even. This was the most even of all patterns in a search.
+    let between = vec2(0.22, 0.22 * side);
+    // Split at 11.25 and 33.75 degrees.
+    let step = select(select(diagonal, between, slope < 0.668), straight, slope < 0.199);
+    // 2^32 / golden ratio.
+    return fract(dot(p, step) + frame_offset(2654435769u));
 }
 
 /// The point `distance` pixels (signed) along a path through the pixel that starts out along
@@ -1218,14 +1233,9 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     }
     let center_color = textureLoad(screen_texture, p, 0);
 
-    // One value jitters the samples along the blur, the other picks the velocity tile.
     // At half resolution, index the noise by the half resolution pixel: skipping every other texel
-    // would lose the blue noise property.
-    let noise_pair = sample_noise(vec2<i32>(position.xy), screen_size);
-    let noise = noise_pair.x;
-    let tile_noise = noise_pair.y;
-
-    let tile = jittered_tile(p, tile_noise);
+    // would lose how evenly it is spread.
+    let tile = jittered_tile(p, tile_noise(vec2<i32>(position.xy)));
     let neighborhood = tile_motion_at(textureLoad(neighbor_max_velocity, tile, 0), tile, p);
     let v_max = neighborhood.xy;
     // Curvatures are only known with the velocity history: without it, sample along straight lines.
@@ -1253,9 +1263,12 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     // the blur, at a random offset within it. Unlike evenly spaced samples with a small shared
     // jitter, this covers every distance with equal probability and treats both sides of the pixel
     // alike, so the blur fades symmetrically across the silhouette of an object. The two
-    // directions use different offsets.
+    // directions are half an interval apart, so where they are the same, together they are evenly
+    // spaced samples of twice as many intervals.
     let strata = 0.5 * n;
-    let offsets = vec2(noise, fract(noise + 0.618034));
+    let center = textureLoad(prepared, p, 0);
+    let noise = sample_noise(floor(position.xy), smoothing_path(center, v_max, v_max_length, curvature_n, n).xy);
+    let offsets = vec2(noise, fract(noise + 0.5));
 
     // Fast path: when every pixel that the samples can reach moves about as fast as, and in the
     // same direction as, the fastest velocity in the neighborhood, depth order and per-sample
@@ -1276,9 +1289,8 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     // Choose the second sampling direction, `w_c` (Guertin et al. 2014, section 4.1). This is the
     // pixel's own velocity direction. A nearly static pixel takes instead the largest velocity
     // nearby that moves across the dominant one, whose blur the samples along the dominant
-    // velocity would miss; with none, the direction perpendicular to the dominant velocity, so that
-    // half of the samples explore a direction the dominant velocity would otherwise hide.
-    let center = textureLoad(prepared, p, 0);
+    // velocity would miss. With none there is nothing else to find, so all samples follow the
+    // dominant velocity: twice as many for the blur that fades out next to a moving object.
     let w_n = v_max / v_max_length;
     let v_c = center.xy;
     let v_c_length = max(length(v_c), 0.5);
@@ -1286,10 +1298,10 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let across = tile_motion_at(textureLoad(cross_neighbor_max_velocity, tile, 0), tile, p);
     let across_length = length(across.xy);
     let has_across = across_length >= 0.5;
-    var w_p = select(vec2(-w_n.y, w_n.x), across.xy / max(across_length, 1e-6), has_across);
+    var w_p = select(w_n, across.xy / max(across_length, 1e-6), has_across);
     var curvature_c = 0.0;
     @if(CURVED_MOTION) {
-        curvature_c = select(select(0.0, across.z, has_across), center.w, center_moving > 0.5);
+        curvature_c = select(select(curvature_n, across.z, has_across), center.w, center_moving > 0.5);
     }
     if dot(w_p, v_c) < 0.0 {
         w_p = -w_p;
@@ -1300,7 +1312,7 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     // own velocity rather than the neighborhood's. Spread over the dominant velocity, few of them
     // would land within the center's reach next to a much faster object, and the background there
     // would stay sharp. A nearly static pixel spreads them over the velocity across, or the full
-    // dominant velocity to explore the perpendicular.
+    // dominant velocity.
     let static_extent = select(v_max_length, across_length, has_across);
     let center_extent = mix(static_extent, min(v_c_length, v_max_length), center_moving);
     let center_direction = center.xy / max(length(center.xy), 1e-6);
@@ -1348,7 +1360,8 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         let background = 1.0 - foreground;
 
         // How well the center pixel's motion aligns with the sampling direction.
-        let w_a = abs(dot(w_c, direction));
+        // A static pixel has no motion of its own to blur it with its neighbors.
+        let w_a = abs(dot(w_c, direction)) * center_moving;
         // Whether the sample's blur actually passes over the center pixel. Guertin et al. use the
         // alignment of the sample's velocity with the sampling direction, but that leaks: a very
         // bright object moving mostly sideways, sampled from a static pixel above it, still gets a
@@ -1411,8 +1424,17 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     // Each direction estimates the coverage from its own half of the samples. An object only covers
     // the pixel along the line it moves on, so the other direction misses it: averaging over all the
     // samples would halve the coverage outside the silhouette of a blurred object, leaving a step
-    // where its blur meets the inside of the object.
-    let coverage = min(max(foreground_coverage.x, foreground_coverage.y) / (0.5 * n), 1.0);
+    // where its blur meets the inside of the object. Where both directions are the same and reach
+    // about as far, they see the same objects, and averaging them halves the steps that the coverage
+    // comes in. The larger of the two would only pick whichever is off upward. But if the center's
+    // samples stop short, they miss what the others find farther out.
+    let same_samples = smoothstep(0.95, 1.0, abs(dot(w_n, w_c)))
+        * smoothstep(0.5, 1.0, center_extent / v_max_length);
+    let coverage = min(mix(
+        max(foreground_coverage.x, foreground_coverage.y),
+        0.5 * (foreground_coverage.x + foreground_coverage.y),
+        same_samples,
+    ) / (0.5 * n), 1.0);
     let foreground_color = foreground_sum / max(foreground_weight, 1e-6);
     let background_color = background_sum / background_weight;
     return vec4(mix(background_color, foreground_color, coverage), gather_alpha(center_color.a, coverage));
