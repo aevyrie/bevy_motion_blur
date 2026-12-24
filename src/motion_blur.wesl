@@ -504,10 +504,13 @@ fn screen_position(position: vec3<f32>, screen_size: vec2<f32>) -> vec3<f32> {
 /// but the wheel's point now moves across its motion vector, and the ball along it: treated as a
 /// wheel, the ball blurs sideways.
 ///
-/// The surface around the point tells them apart, because all of a ball moves alike. On a wheel, the
-/// point that is now where this one was a frame ago moves the way this one did then, so the motion
-/// between the two differs by as much as this point's own changed since the last frame. That holds
-/// at any speed and seen from any angle, so it needs no tuning for either.
+/// The surface right around the point tells them apart. All of a ball moves alike, but on a wheel,
+/// motion changes from place to place just as it does over time: carried over the distance the point
+/// moved, the difference to its neighbors comes to how much its own motion changed since the last
+/// frame. That holds at any speed and seen from any angle, so it needs no tuning for either.
+///
+/// Extrapolated from the neighbors, not read from where the point was a frame ago: something else
+/// can be there by now.
 @if(VELOCITY_HISTORY)
 fn curve_weight(
     coords: vec2<i32>,
