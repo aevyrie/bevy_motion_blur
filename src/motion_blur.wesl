@@ -1213,6 +1213,33 @@ fn arc_miss(path: vec3<f32>, q: vec2<f32>) -> f32 {
     return (path.z * dot(q, q) - 2.0 * dot(q, perpendicular)) / (length(path.z * q - perpendicular) + 1.0);
 }
 
+/// Something that may be blurred over a pixel: where it is, its `prepared` data, and how far its path
+/// misses the pixel (see `arc_miss`).
+struct Passing {
+    coords: vec2<i32>,
+    data: vec4<f32>,
+    miss: f32,
+}
+
+/// Moves sideways from a point whose path misses pixel `p`, by as much as it misses, to a point
+/// whose path should pass over it.
+fn move_onto_path(from_point: Passing, p: vec2<i32>, screen_size: vec2<i32>) -> Passing {
+    let direction = sample_path(from_point.data).xy;
+    let sideways = vec2<i32>(round(vec2(-direction.y, direction.x) * from_point.miss));
+    var to: Passing;
+    to.coords = clamp(from_point.coords - sideways, vec2(0), screen_size - 1);
+    to.data = textureLoad(prepared, to.coords, 0);
+    // Something static there is not what moves over the pixel. Right beside the pixel it would count
+    // as the surface the pixel is on, and leave a seam around the object's outline.
+    to.miss = select(2.0, arc_miss(sample_path(to.data), vec2<f32>(p - to.coords)), length(to.data.xy) >= 0.5);
+    return to;
+}
+
+/// Whether moving again could help: the path still misses, and there is a path to follow.
+fn still_misses(point: Passing) -> bool {
+    return abs(point.miss) > 1.0 && length(point.data.xy) >= 0.5;
+}
+
 /// The gather pass's output alpha. At half resolution it carries how much of the pixel is covered by
 /// something in front blurred over it, from which the smoothing separates that from a static pixel's
 /// own color. At full resolution it keeps the scene's alpha.
@@ -1382,25 +1409,31 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         // it on the same object passes over it. Move a sample that misses sideways by that much and
         // look again. Accepting near misses instead would spread the object past its edge, where
         // there is no such point: a fringe around the rim of a spinning disc.
-        var path = sample_path(sample_data);
-        var miss = arc_miss(path, vec2<f32>(p - sample_coords));
+        //
+        // On something tumbling, the motion differs again at the point that it moved to, and one move
+        // is not enough. What is dropped then leaves notches in the edge of the blur, so where that
+        // edge fades out over a static background, move up to twice more. Nested, because a loop here
+        // slows down every pixel, even those that never move a sample. Only with the velocity history:
+        // the straight paths there are without it lead farther astray with every move.
+        var passing = Passing(sample_coords, sample_data, arc_miss(sample_path(sample_data), vec2<f32>(p - sample_coords)));
         var front_color = sample_color;
-        var front_depth = sample_data.z;
-        var front_length = v_s_length;
         var front_distance = sample_distance;
-        if abs(miss) > 1.0 && length(v_s) >= 0.5 && sample_distance <= v_s_length + 1.0 {
-            let q = clamp(sample_coords - vec2<i32>(round(vec2(-path.y, path.x) * miss)), vec2(0), screen_size - 1);
-            let data = textureLoad(prepared, q, 0);
-            path = sample_path(data);
-            // Something static there is not what moves over the pixel. Right beside the pixel it would
-            // count as the surface the pixel is on, and leave a seam around the object's outline.
-            miss = select(2.0, arc_miss(path, vec2<f32>(p - q)), length(data.xy) >= 0.5);
-            front_color = textureLoad(screen_texture, q, 0).rgb;
-            front_depth = data.z;
-            front_length = max(length(data.xy), 0.5);
-            front_distance = length(vec2<f32>(p - q));
+        if still_misses(passing) && sample_distance <= v_s_length + 1.0 {
+            passing = move_onto_path(passing, p, screen_size);
+            @if(CURVED_MOTION) {
+                if center_moving < 0.5 && still_misses(passing) {
+                    passing = move_onto_path(passing, p, screen_size);
+                    if still_misses(passing) {
+                        passing = move_onto_path(passing, p, screen_size);
+                    }
+                }
+            }
+            front_color = textureLoad(screen_texture, passing.coords, 0).rgb;
+            front_distance = length(vec2<f32>(p - passing.coords));
         }
-        let w_b = saturate(2.0 - abs(miss));
+        let front_depth = passing.data.z;
+        let front_length = max(length(passing.data.xy), 0.5);
+        let w_b = saturate(2.0 - abs(passing.miss));
 
         // A sample in front counts if its own blur reaches the center pixel. A sample behind counts
         // if the center pixel's blur reaches it, revealing the background behind the center.
