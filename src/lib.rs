@@ -157,8 +157,9 @@ pub struct ReconstructionMotionBlur {
     /// The quality of motion blur, corresponding to the maximum number of per-pixel samples taken
     /// in each direction during blur.
     ///
-    /// Up to `samples * 2` samples are taken per pixel, along with the pixel itself. Pixels that
-    /// move less use fewer samples, at most one per pixel of blur. Higher values reduce noise.
+    /// Up to `samples * 2` samples are taken per pixel, along with the pixel itself, and twice that
+    /// for static pixels next to something moving, where noise shows most. Shorter blurs use fewer
+    /// samples. Higher values reduce noise.
     /// Setting this to `0` disables motion blur.
     pub samples: u32,
     /// How much of the blur caused by the camera turning to keep, from `0.0` to `1.0`.

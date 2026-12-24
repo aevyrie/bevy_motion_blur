@@ -1257,15 +1257,15 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4(center_color.rgb, gather_alpha(center_color.a, 0.0));
     }
 
-    let sample_count = gather_sample_count(v_max_length);
-    let n = f32(sample_count);
+    var sample_count = gather_sample_count(v_max_length);
+    var n = f32(sample_count);
     // Each direction's samples are stratified: one sample in each of `n / 2` equal intervals of
     // the blur, at a random offset within it. Unlike evenly spaced samples with a small shared
     // jitter, this covers every distance with equal probability and treats both sides of the pixel
     // alike, so the blur fades symmetrically across the silhouette of an object. The two
     // directions are half an interval apart, so where they are the same, together they are evenly
     // spaced samples of twice as many intervals.
-    let strata = 0.5 * n;
+    var strata = 0.5 * n;
     let center = textureLoad(prepared, p, 0);
     let noise = sample_noise(floor(position.xy), smoothing_path(center, v_max, v_max_length, curvature_n, n).xy);
     let offsets = vec2(noise, fract(noise + 0.5));
@@ -1297,6 +1297,15 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let center_moving = clamp((v_c_length - 0.5) / CENTER_DIRECTION_THRESHOLD, 0.0, 1.0);
     let across = tile_motion_at(textureLoad(cross_neighbor_max_velocity, tile, 0), tile, p);
     let across_length = length(across.xy);
+    // The blur that fades out over a static background is where noise shows most: the streaks it
+    // leaves comb the edge of the blur, with no detail to hide them. These pixels are few, only those
+    // beside something moving, so take twice the samples there. The smoothing still spans the
+    // intervals of the usual count, so it averages twice as many as well.
+    if center_moving < 0.5 {
+        sample_count *= 2u;
+        n = f32(sample_count);
+        strata = 0.5 * n;
+    }
     let has_across = across_length >= 0.5;
     var w_p = select(w_n, across.xy / max(across_length, 1e-6), has_across);
     var curvature_c = 0.0;
