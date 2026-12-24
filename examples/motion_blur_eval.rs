@@ -3202,7 +3202,10 @@ fn animate_motion_graphics(clock: Res<Clock>, mut shapes: Query<(&Graphic, &mut 
                 // and under gravity off its floor: two round trips across and four bounces per
                 // MOTION_LOOP, so it ends where it began. Each bounce rises 7 units, slowing to
                 // rest at the top and leaving the floor at 28 units a second.
-                let u = ((t + offset) * 2.0 / MOTION_LOOP).rem_euclid(1.0);
+                // `MB_BOUNCE_SHIFT` (of a round trip) makes it hit the walls in flight instead of
+                // in the corners, where it comes straight back: -0.1 turns it by about 90 degrees.
+                let shift: f32 = std::env::var("MB_BOUNCE_SHIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                let u = ((t + offset) * 2.0 / MOTION_LOOP + shift).rem_euclid(1.0);
                 let x = (8.0 - 0.45) * (2.0 * (2.0 * u - 1.0).abs() - 1.0);
                 let hop = ((t + offset) * 4.0 / MOTION_LOOP).rem_euclid(1.0);
                 let y = -4.5 + 0.45 + 7.0 * 4.0 * hop * (1.0 - hop);

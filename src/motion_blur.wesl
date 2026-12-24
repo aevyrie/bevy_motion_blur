@@ -522,9 +522,10 @@ fn curve_weight(
     let cos_turn = dot(last, motion) / max(length(last) * length(motion), 1e-6);
     // Things also curve without spinning, like a ball in flight, but only gently: the sharper the
     // turn, the more it takes a surface that agrees. Blended, as a cutoff would make the blur jump
-    // from one frame to the next. Reaches one just before no turn at all, where most pixels are, to
-    // spare them the reads below.
-    let gentle = saturate((1.0 + cos_turn) / 1.98);
+    // from one frame to the next. Gone by 60 degrees, as bounces commonly turn things by about 90,
+    // and any curve left there aims the blur off their motion. Reaches one just before no turn at
+    // all, where most pixels are, to spare them the reads below.
+    let gentle = smoothstep(0.5, 0.98, cos_turn);
     if gentle >= 1.0 {
         return 1.0;
     }
