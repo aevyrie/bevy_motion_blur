@@ -1505,8 +1505,19 @@ struct SmoothHalfTap {
     static_weight: f32,
 }
 
-fn smooth_half_tap(position: vec2<i32>, screen_size: vec2<i32>, half_size: vec2<i32>) -> SmoothHalfTap {
-    let q = clamp(position, vec2(0), screen_size - 1);
+/// How much a static tap tells about what is blurred over a static center: nothing if it is in front
+/// of it. What passes between the two is hidden behind the tap, which then has no blur over it, and
+/// counting that would let the sharp background through as a dark line around the tap's surface.
+fn not_in_front(center_depth: f32, tap_depth: f32) -> f32 {
+    return saturate(2.0 - 2.0 * depth_in_front(center_depth, tap_depth));
+}
+
+/// With `whole_texel`, reads the nearest blurred pixel instead of interpolating. A static center
+/// needs that to tell surfaces apart (see `not_in_front`): halfway between two, the blur is a mix of
+/// both. Something moving is blurred anyway, and there interpolating leaves less noise.
+fn smooth_half_tap(position: vec2<i32>, whole_texel: bool, half_size: vec2<i32>) -> SmoothHalfTap {
+    let snapped = (position + RES_SCALE / 2) / RES_SCALE * RES_SCALE;
+    let q = clamp(select(position, snapped, whole_texel), vec2(0), (half_size - 1) * RES_SCALE);
     let q_prepared = textureLoad(prepared, q, 0);
     let uv = (vec2<f32>(q) / f32(RES_SCALE) + 0.5) / vec2<f32>(half_size);
     let tap = textureSampleLevel(half_resolution_blur, linear_sampler, uv, 0.0);
@@ -1696,8 +1707,8 @@ fn smooth_half(@builtin(position) position: vec4<f32>) -> SmoothedBlur {
             // The two taps of the pair, written out rather than in a loop over an array: an array
             // indexed in a loop can end up in slow per-thread memory, which slows this whole pass,
             // even for pixels that never come here.
-            let plus = smooth_half_tap(p + offsets.xy, screen_size, half_size);
-            let minus = smooth_half_tap(p + offsets.zw, screen_size, half_size);
+            let plus = smooth_half_tap(p + offsets.xy, center_static >= 0.5, half_size);
+            let minus = smooth_half_tap(p + offsets.zw, center_static >= 0.5, half_size);
             // The blurred image is smoothed across silhouettes too: the gather already blends the
             // two sides continuously, and smoothing each side on its own would pull them apart. How
             // far depends on what is in front: see `smoothing_weight`.
@@ -1709,11 +1720,13 @@ fn smooth_half(@builtin(position) position: vec4<f32>) -> SmoothedBlur {
             blurred_weight += plus_weight + minus_weight;
             // A pair counts only as much as its weaker tap, so that the window stays centered at a
             // silhouette.
-            let pair_weight = tent * min(plus.static_weight, minus.static_weight);
+            let plus_static = plus.static_weight * not_in_front(center.z, plus.depth);
+            let minus_static = minus.static_weight * not_in_front(center.z, minus.depth);
+            let pair_weight = tent * min(plus_static, minus_static);
             layer += (plus.layer + minus.layer) * pair_weight;
             layer_weight += 2.0 * pair_weight;
-            lone_layer += (plus.layer * plus.static_weight + minus.layer * minus.static_weight) * tent;
-            lone_weight += (plus.static_weight + minus.static_weight) * tent;
+            lone_layer += (plus.layer * plus_static + minus.layer * minus_static) * tent;
+            lone_weight += (plus_static + minus_static) * tent;
         }
     }
     if layer_weight < 1e-3 {
@@ -1725,6 +1738,28 @@ fn smooth_half(@builtin(position) position: vec4<f32>) -> SmoothedBlur {
         vec4(blurred / blurred_weight, known),
         layer * (known / max(layer_weight, 1e-6)),
     );
+}
+
+/// What is blurred over a static pixel: the smoothed layer, interpolated like the bilinear filter
+/// does, but without the blurred pixels on something in front (see `not_in_front`).
+fn layer_over(p: vec2<i32>, depth: f32) -> vec4<f32> {
+    let half_size = vec2<i32>(textureDimensions(smoothed_layer));
+    let screen_size = vec2<i32>(textureDimensions(screen_texture));
+    let base = p / RES_SCALE;
+    let f = vec2<f32>(p - base * RES_SCALE) / f32(RES_SCALE);
+    var sum = vec4(0.0);
+    var known = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let corner = vec2(i & 1, i >> 1u);
+        let q = min(base + corner, half_size - 1);
+        let share = mix(1.0 - f, f, vec2<f32>(corner));
+        let q_depth = textureLoad(prepared, min(q * RES_SCALE, screen_size - 1), 0).z;
+        // Never quite zero, for a pixel with something in front on all sides.
+        let weight = share.x * share.y * (not_in_front(depth, q_depth) + 1e-3);
+        sum += textureLoad(smoothed_layer, q, 0) * weight;
+        known += textureLoad(half_resolution_blur, q, 0).a * weight;
+    }
+    return sum / max(known, 1e-6);
 }
 
 /// Fills in the full resolution image: the half resolution blur, upscaled by the bilinear filter.
@@ -1741,8 +1776,12 @@ fn upscale(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     // `p / RES_SCALE` in blurred texels.
     let uv = (vec2<f32>(p) / f32(RES_SCALE) + 0.5) / vec2<f32>(textureDimensions(half_resolution_blur));
     let blurred = textureSampleLevel(half_resolution_blur, linear_sampler, uv, 0.0);
-    let layer = textureSampleLevel(smoothed_layer, linear_sampler, uv, 0.0) / max(blurred.a, 1e-3);
-    let over = select(blurred.rgb, sharp.rgb * (1.0 - layer.a) + layer.rgb, blurred.a > 1e-3);
-    let keep_detail = saturate(1.5 - length(textureLoad(prepared, p, 0).xy));
+    let center = textureLoad(prepared, p, 0);
+    let keep_detail = saturate(1.5 - length(center.xy));
+    if keep_detail == 0.0 || blurred.a <= 1e-3 {
+        return vec4(max(blurred.rgb, vec3(0.0)), sharp.a);
+    }
+    let layer = layer_over(p, center.z);
+    let over = sharp.rgb * (1.0 - layer.a) + layer.rgb;
     return vec4(max(mix(blurred.rgb, over, keep_detail), vec3(0.0)), sharp.a);
 }
