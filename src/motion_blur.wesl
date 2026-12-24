@@ -499,6 +499,44 @@ fn screen_position(position: vec3<f32>, screen_size: vec2<f32>) -> vec3<f32> {
     return vec3(vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * screen_size, clip.w);
 }
 
+/// Guards against bending the blur of something that bounced. A ball coming straight back off a wall
+/// has the same last two motion vectors as a point on a wheel turning half way around every frame,
+/// but the wheel's point now moves across its motion vector, and the ball along it: treated as a
+/// wheel, the ball blurs sideways.
+///
+/// The surface around the point tells them apart, because all of a ball moves alike. On a wheel, the
+/// point that is now where this one was a frame ago moves the way this one did then, so the motion
+/// between the two differs by as much as this point's own changed since the last frame. That holds
+/// at any speed and seen from any angle, so it needs no tuning for either.
+@if(VELOCITY_HISTORY)
+fn curve_weight(
+    coords: vec2<i32>,
+    motion: vec2<f32>,
+    linear_depth: f32,
+    last: vec2<f32>,
+    screen_size: vec2<f32>,
+) -> f32 {
+    let cos_turn = dot(last, motion) / max(length(last) * length(motion), 1e-6);
+    // Things also curve without spinning, like a ball in flight, but only gently: the sharper the
+    // turn, the more it takes a surface that agrees. Blended, as a cutoff would make the blur jump
+    // from one frame to the next. Reaches one just before no turn at all, where most pixels are, to
+    // spare them the reads below.
+    let gentle = saturate((1.0 + cos_turn) / 1.98);
+    if gentle >= 1.0 {
+        return 1.0;
+    }
+    let step_x = surface_neighbor(coords, vec2(2, 0), linear_depth, screen_size);
+    let step_y = surface_neighbor(coords, vec2(0, 2), linear_depth, screen_size);
+    if all(step_x == vec2(0)) || all(step_y == vec2(0)) {
+        // Too thin to tell: trust the curve, for the sake of spokes and blades.
+        return 1.0;
+    }
+    let change = (pixel_motion(coords + step_x, screen_size).xy - motion) * (motion.x / f32(step_x.x))
+        + (pixel_motion(coords + step_y, screen_size).xy - motion) * (motion.y / f32(step_y.y));
+    let spinning = smoothstep(0.25, 0.75, length(change) / max(length(last - motion), 1e-6));
+    return mix(gentle, 1.0, spinning);
+}
+
 /// The pixel's path over the exposure, from its last three positions. Something spinning, like a
 /// wheel, moves each of its points on a circle, but seen from any angle but straight on, that
 /// circle is an ellipse on screen, which bends hardest at its ends and least at its sides. Fitting
@@ -508,6 +546,29 @@ fn screen_position(position: vec3<f32>, screen_size: vec2<f32>) -> vec3<f32> {
 /// the same surface, and turn by about as much each frame; otherwise, a circle on screen.
 @if(VELOCITY_HISTORY)
 fn turning_path(
+    coords: vec2<i32>,
+    motion: vec2<f32>,
+    linear_depth: f32,
+    last: vec4<f32>,
+    half_exposure: f32,
+    screen_size: vec2<f32>,
+) -> Path {
+    let curved = curved_path(coords, motion, linear_depth, last, half_exposure, screen_size);
+    if !last_found(last) {
+        return curved;
+    }
+    // The motion vector is measured and the curve is a guess, so only leave it with good reason.
+    let weight = curve_weight(coords, motion, linear_depth, last.xy, screen_size);
+    return Path(
+        mix(motion * half_exposure, curved.a, weight),
+        curved.b * weight,
+        curved.theta * weight,
+    );
+}
+
+/// The path if the point follows a curve through its last positions.
+@if(VELOCITY_HISTORY)
+fn curved_path(
     coords: vec2<i32>,
     motion: vec2<f32>,
     linear_depth: f32,
