@@ -7,7 +7,7 @@
 //! deterministic and comparable frame for frame.
 //!
 //! Scenes: `projectiles`, `pan` (Sponza); `destruction` (against the sky); `jet`, `jet_track`, `forest_chase`,
-//! `forest_fly` (outdoor, HDRI sky); `night_street`.
+//! `forest_fly` (outdoor, HDRI sky); `night_street`; `shooter`.
 
 use bevy::{
     camera::Exposure,
@@ -64,6 +64,8 @@ enum Scene {
     ForestChase,
     ForestFly,
     NightStreet,
+    /// The showpiece: a first-person view of a player firing big red balls among colorful boxes.
+    Shooter,
     /// A plain test: a fast pillar in front of a slowly moving wall, next to a static post.
     Test,
     /// A close-up of a runner passing just in front of a static camera, over a grass field.
@@ -133,6 +135,7 @@ fn main() {
         Ok("forest_chase") => Scene::ForestChase,
         Ok("forest_fly") => Scene::ForestFly,
         Ok("night_street") => Scene::NightStreet,
+        Ok("shooter") => Scene::Shooter,
         Ok("test") => Scene::Test,
         Ok("run") => Scene::Run,
         Ok("reel") => Scene::Reel,
@@ -245,7 +248,8 @@ fn main() {
                 animate_jet.run_if(|s: Res<Scene>| matches!(*s, Scene::Jet | Scene::JetTrack)),
                 animate_forest
                     .run_if(|s: Res<Scene>| matches!(*s, Scene::ForestChase | Scene::ForestFly)),
-                animate_street.run_if(resource_equals(Scene::NightStreet)),
+                (animate_street.run_if(resource_equals(Scene::NightStreet)),
+                    animate_shooter.run_if(resource_equals(Scene::Shooter))),
                 (rig_wheels, spin_wheels).chain().run_if(|s: Res<Scene>| {
                     matches!(
                         *s,
@@ -922,9 +926,9 @@ pub fn mb_state() -> String {
     WEB_STATE.lock().unwrap().clone()
 }
 
-const PLAY_SCENES: [&str; 13] = [
+const PLAY_SCENES: [&str; 14] = [
     "destruction", "destruction_night", "tracers", "car_turn", "projectiles", "pan", "jet", "jet_track", "forest_chase", "forest_fly",
-    "night_street", "test", "run",
+    "night_street", "shooter", "test", "run",
 ];
 /// Scene frames after which play mode starts the scene over.
 const PLAY_LOOP_FRAMES: u32 = 600;
@@ -1140,6 +1144,7 @@ fn scene_name(scene: &Scene) -> &'static str {
         Scene::ForestChase => "forest_chase",
         Scene::ForestFly => "forest_fly",
         Scene::NightStreet => "night_street",
+        Scene::Shooter => "shooter",
         Scene::Test => "test",
         Scene::Run => "run",
         Scene::Reel => "reel",
@@ -1156,6 +1161,7 @@ fn setup_scene(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    mut mediums: ResMut<Assets<bevy::light::atmosphere::ScatteringMedium>>,
     camera: Single<(Entity, &mut Transform), With<Camera3d>>,
 ) {
     let (camera_entity, mut camera) = camera.into_inner();
@@ -1352,6 +1358,17 @@ fn setup_scene(
             *camera = Transform::from_xyz(0.0, 0.9, RUN_CAMERA_DISTANCE)
                 .looking_at(Vec3::new(0.0, 0.85, 0.0), Vec3::Y);
             spawn_runner(&mut commands, &asset_server, Transform::default(), RunnerPath);
+        }
+        Scene::Shooter => {
+            commands.spawn(bevy::light::Atmosphere::earth(
+                mediums.add(bevy::light::atmosphere::ScatteringMedium::earth(256, 256)),
+            ));
+            commands.entity(camera_entity).insert((
+                bevy::pbr::AtmosphereSettings::default(),
+                bevy::light::AtmosphereEnvironmentMapLight::default(),
+                Exposure { ev100: 13.6 },
+            ));
+            spawn_shooter(camera_entity, &mut commands, &mut meshes, &mut materials);
         }
         Scene::NightStreet => {
             *camera = Transform::from_xyz(-3.0, 1.4, 9.0)
@@ -2440,6 +2457,216 @@ fn animate_street(clock: Res<Clock>, movers: Query<(&mut Transform, &Mover)>) {
             *transform = Transform::from_xyz(x, 0.0, lane)
                 .looking_to(Vec3::X * speed.signum(), Vec3::Y);
         }
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Shooter
+// -------------------------------------------------------------------------------------------------
+
+const SHOT_INTERVAL: f32 = 0.11;
+/// In m/s.
+const SHOT_SPEED: f32 = 28.0;
+const SHOT_RADIUS: f32 = 0.2;
+/// The end of the gun's barrel, from the camera.
+const MUZZLE: Vec3 = Vec3::new(0.3, -0.24, -1.0);
+
+/// Fired at `index * SHOT_INTERVAL`.
+#[derive(Component)]
+struct Shot(u32);
+
+#[derive(Component)]
+struct Gun;
+
+/// Where the player looks: (time, degrees right of -Z, degrees up).
+const LOOK: [(f32, f32, f32); 8] = [
+    (0.0, 0.0, 1.0),
+    (1.1, 0.0, 4.0),
+    (1.5, 34.0, 7.0),
+    (2.5, 22.0, 4.0),
+    (2.95, -40.0, 8.0),
+    (4.0, -24.0, 5.0),
+    (4.45, 4.0, 14.0),
+    (6.0, 0.0, 3.0),
+];
+
+/// The player runs between the boxes, weaving and flicking the view between targets.
+fn player(t: f32) -> Transform {
+    let next = LOOK.iter().position(|k| k.0 > t).unwrap_or(LOOK.len() - 1).max(1);
+    let (a, b) = (LOOK[next - 1], LOOK[next]);
+    let s = ((t - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
+    let s = s * s * (3.0 - 2.0 * s);
+    let right = a.1.lerp(b.1, s).to_radians();
+    let up = a.2.lerp(b.2, s).to_radians();
+    Transform::from_xyz(
+        0.7 * ops::sin(1.1 * t),
+        1.45 + 0.03 * ops::sin(t * 13.0),
+        5.0 - 2.6 * t,
+    )
+    .with_rotation(Quat::from_rotation_y(-right) * Quat::from_rotation_x(up))
+}
+
+/// How far the last shot has pushed the gun back.
+fn recoil(t: f32) -> Vec3 {
+    Vec3::Z * 0.06 * ops::exp(-22.0 * t.rem_euclid(SHOT_INTERVAL))
+}
+
+/// The boxes that the balls bounce off: center, half size and which color.
+fn boxes() -> Vec<(Vec3, Vec3, usize)> {
+    let mut boxes = Vec::new();
+    // One in each cell of a grid, so that none overlap, with an aisle for the player.
+    for row in 0..14i32 {
+        for column in -4..=4i32 {
+            let i = (row * 9 + column + 4) as u32;
+            if column == 0 && row < 9 || hash(i * 3) < 0.25 {
+                continue;
+            }
+            let half = Vec3::new(0.5 + 0.8 * hash(i * 5), 0.4 + 2.0 * hash(i * 7).powi(2), 0.5 + 0.8 * hash(i * 11));
+            let slack = 1.75 - half;
+            let center = Vec3::new(
+                column as f32 * 3.8 + slack.x * (hash(i * 13) * 2.0 - 1.0),
+                half.y,
+                4.0 - row as f32 * 3.8 + slack.z * (hash(i * 17) * 2.0 - 1.0),
+            );
+            boxes.push((center, half, (hash(i * 19) * 6.0) as usize % 6));
+        }
+    }
+    boxes
+}
+
+fn spawn_shooter(
+    camera: Entity,
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    commands.spawn((
+        DirectionalLight {
+            illuminance: bevy::light::light_consts::lux::RAW_SUNLIGHT,
+            shadow_maps_enabled: true,
+            ..default()
+        },
+        Transform::default().looking_to(Vec3::new(-0.55, -0.6, -0.5), Vec3::Y),
+    ));
+    commands.spawn((
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(2000.0, 2000.0))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.8, 0.8, 0.8),
+            perceptual_roughness: 0.9,
+            ..default()
+        })),
+    ));
+    let paints = [
+        (0.02, 0.25, 0.95),
+        (0.0, 0.7, 0.85),
+        (1.0, 0.72, 0.0),
+        (0.1, 0.7, 0.15),
+        (0.45, 0.1, 0.85),
+        (1.0, 0.4, 0.0),
+    ]
+    .map(|(r, g, b)| {
+        materials.add(StandardMaterial {
+            base_color: Color::srgb(r, g, b),
+            perceptual_roughness: 0.6,
+            ..default()
+        })
+    });
+    for (center, half, paint) in boxes() {
+        commands.spawn((
+            Mesh3d(meshes.add(Cuboid { half_size: half })),
+            MeshMaterial3d(paints[paint].clone()),
+            Transform::from_translation(center),
+        ));
+    }
+    let red = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.9, 0.02, 0.02),
+        perceptual_roughness: 0.3,
+        clearcoat: 1.0,
+        ..default()
+    });
+    let ball = meshes.add(Sphere::new(SHOT_RADIUS).mesh().uv(64, 32));
+    for i in 0..60 {
+        commands.spawn((
+            Mesh3d(ball.clone()),
+            MeshMaterial3d(red.clone()),
+            Transform::from_scale(Vec3::splat(0.2)),
+            Shot(i),
+        ));
+    }
+    let metal = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.12, 0.13, 0.15),
+        metallic: 0.8,
+        perceptual_roughness: 0.4,
+        ..default()
+    });
+    let trim = materials.add(StandardMaterial {
+        base_color: Color::srgb(1.0, 0.45, 0.05),
+        perceptual_roughness: 0.5,
+        ..default()
+    });
+    let along_z = Quat::from_rotation_x(PI / 2.0);
+    let parts = [
+        (meshes.add(Cylinder::new(0.075, 0.5)), metal.clone(), Vec3::new(0.0, 0.0, 0.26), along_z),
+        (meshes.add(Torus::new(0.062, 0.095)), trim.clone(), Vec3::new(0.0, 0.0, 0.02), along_z),
+        (meshes.add(Torus::new(0.068, 0.088)), trim, Vec3::new(0.0, 0.0, 0.4), along_z),
+        (meshes.add(Cuboid::new(0.15, 0.17, 0.45)), metal, Vec3::new(0.0, -0.02, 0.68), Quat::IDENTITY),
+    ];
+    commands.entity(camera).with_children(|c| {
+        c.spawn((Transform::from_translation(MUZZLE).with_scale(Vec3::splat(0.65)), Visibility::default(), Gun)).with_children(|c| {
+            for (mesh, material, position, rotation) in parts {
+                c.spawn((
+                    Mesh3d(mesh),
+                    MeshMaterial3d(material),
+                    Transform::from_translation(position).with_rotation(rotation),
+                ));
+            }
+        });
+    });
+}
+
+fn animate_shooter(
+    clock: Res<Clock>,
+    mut shots: Query<(&mut Transform, &Shot), (Without<Camera3d>, Without<Gun>)>,
+    gun: Single<&mut Transform, (With<Gun>, Without<Camera3d>)>,
+    camera: Single<&mut Transform, With<Camera3d>>,
+) {
+    let t = clock.t();
+    *camera.into_inner() = player(t);
+    gun.into_inner().translation = MUZZLE + recoil(t);
+    let boxes = boxes();
+    for (mut transform, shot) in &mut shots {
+        let fired = shot.0 as f32 * SHOT_INTERVAL;
+        let age = t - fired;
+        if age <= 0.0 {
+            // Waiting out of sight in the barrel, so that its first motion vector starts there.
+            *transform = Transform::from_translation(player(t) * (MUZZLE + recoil(t) + Vec3::Z * 0.1))
+                .with_scale(Vec3::splat(0.2));
+            continue;
+        }
+        let player = player(fired);
+        let mut position = player * MUZZLE;
+        // Towards what is in the middle of the view, 12 m away.
+        let mut velocity = (player * Vec3::new(0.0, 0.0, -12.0) - position).normalize() * SHOT_SPEED;
+        // Bounce off the ground and the boxes. Stepped from the shot every time, so that the scene
+        // is the same whichever frames are rendered.
+        let step = 1.0 / 480.0;
+        for i in 0..(age / step).ceil() as u32 {
+            let dt = step.min(age - i as f32 * step);
+            velocity.y -= 9.8 * dt;
+            position += velocity * dt;
+            let ground = position.with_y(0.0);
+            let touching = boxes.iter().map(|&(c, h, _)| position.clamp(c - h, c + h)).chain([ground]);
+            for point in touching {
+                let away = position - point;
+                let normal = away.normalize_or(Vec3::Y);
+                if away.length_squared() < SHOT_RADIUS * SHOT_RADIUS && velocity.dot(normal) < 0.0 {
+                    velocity -= 1.75 * velocity.dot(normal) * normal;
+                }
+            }
+        }
+        // It swells to full size as it leaves the barrel.
+        let scale = 0.2f32.lerp(1.0, (age / 0.07).min(1.0));
+        *transform = Transform::from_translation(position).with_scale(Vec3::splat(scale));
     }
 }
 
