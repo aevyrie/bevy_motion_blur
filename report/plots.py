@@ -6,6 +6,7 @@ moves, so even no blur at all has a low error.
 """
 import json
 from pathlib import Path
+from statistics import median
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -72,18 +73,18 @@ def cost_panel(plot, box, points, xmax, xstep, ymin=0, labels={}, size=14):
                 plot.text(x + dx, y + dy, text, size + 1, anchor=anchor)
 
 
-def average():
+def across_scenes():
     scenes = DATA['scenes'].values()
-    points = {name: [sum(s[name][i] for s in scenes) / len(scenes) for i in (0, 1)] for name in next(iter(scenes))}
-    plot = Plot(1100, 690, 'Accuracy vs. GPU time, average of 4 scenes', SCALE_NOTE)
+    points = {name: [median(s[name][i] for s in scenes) for i in (0, 1)] for name in next(iter(scenes))}
+    plot = Plot(1100, 690, 'Accuracy vs. GPU time, median of 4 scenes', SCALE_NOTE)
     cost_panel(plot, (90, 140, 1050, 590), points, 2.5, 0.5, labels={
         'old 1': ('1 sample (default)', 14, 0, 'lm'), 'old 2': ('2', 0, 12, 'mt'), 'old 4': ('4', 0, 12, 'mt'),
         'old 8': ('8 samples', 0, 12, 'mt'), 'quarter, no history': ('quarter res, no history', 4, 14, 'mt'),
-        'quarter': ('quarter res', 0, -13, 'mb'), 'half': ('half res (default)', 12, -13, 'lb'),
+        'quarter': ('quarter res', 0, -13, 'mb'), 'half': ('half res (default)', 4, 12, 'lt'),
         'full': ('full res', 0, -13, 'mb')})
     plot.text(570, 624, 'GPU time per frame (ms)', 14, GRAY, anchor='mm')
     plot.text(40, 650, '2560x1440, Apple M5. Quarter res takes 4 samples a pixel, half and full res up to 16.', 13, GRAY)
-    plot.save('cost_average.png')
+    plot.save('cost_median.png')
 
 
 def per_scene():
@@ -111,7 +112,7 @@ def pan():
 
 def defaults():
     rows = [(SCENES[s], *v) for s, v in sorted(DATA['defaults'].items(), key=lambda r: -r[1][1])]
-    rows.append(('Average', *(sum(r[i] for r in rows) / len(rows) for i in (1, 2))))
+    rows.append(('Median', *(median(r[i] for r in rows) for i in (1, 2))))
     top, step = 178, 40
     bottom = top + step * len(rows)
     plot = Plot(1100, bottom + 102, 'Accuracy at default settings, by scene', SCALE_NOTE)
@@ -132,13 +133,13 @@ def defaults():
         plot.dot(px(new), y, NEW, 7)
         plot.text(px(old) - 13, y, f'{old:.0f}%'.replace('-', '−'), 14, bold=last, anchor='rm')
         plot.text(px(new) + 13, y, f'{new:.0f}%', 14, bold=last, anchor='lm')
-    cost = [sum(s[name][0] for s in DATA['scenes'].values()) / 4 for name in ('old 1', 'half')]
-    plot.text(40, bottom + 44, f'2560x1440. Average GPU time on an Apple M5, 4 of these scenes: main {cost[0]:.2f} ms, new {cost[1]:.2f} ms.', 12, GRAY)
+    cost = [median(s[name][0] for s in DATA['scenes'].values()) for name in ('old 1', 'half')]
+    plot.text(40, bottom + 44, f'2560x1440. Median GPU time on an Apple M5, 4 of these scenes: main {cost[0]:.2f} ms, new {cost[1]:.2f} ms.', 12, GRAY)
     plot.text(40, bottom + 64, '* Both filters wrongly blur the car\'s still shadow and wheel highlights.', 12, GRAY)
     plot.save('defaults.png')
 
 
 if __name__ == '__main__':
     OUT.mkdir(exist_ok=True)
-    for draw in (average, per_scene, pan, defaults):
+    for draw in (across_scenes, per_scene, pan, defaults):
         draw()

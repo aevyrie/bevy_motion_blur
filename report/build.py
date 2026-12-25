@@ -11,7 +11,7 @@ alone, since it renders without blur: delete `cache/gt/<scene>` to capture it ag
 Needs: a release build of `examples/motion_blur_eval`, Python 3 with numpy, Pillow and
 imageio-ffmpeg (set MB_PYTHON or run with such an interpreter), and a C compiler.
 """
-import argparse, hashlib, json, math, os, re, shutil, statistics, subprocess, sys, time
+import argparse, hashlib, json, math, os, re, shutil, statistics, statistics, subprocess, sys, time
 from pathlib import Path
 
 import numpy as np
@@ -1372,9 +1372,9 @@ def stage_html(force):
                 '<td>&ndash;</td>' if v is None else f'<td{" class=best" if v == best else ""}>{v:.2f}</td>'
                 for v in vals) + (f'<td>{vals[0] / vals[1]:.1f}&times;</td>' if vals[0] and vals[1] else '<td>&ndash;</td>') + '</tr>')
             tgroups.append((f'{title.split(", ")[0]}, {short}', vals))
-    # Per configuration, its GPU milliseconds and score, averaged over the scenes.
+    # Per configuration, its GPU milliseconds and score, the medians over the scenes.
     by_scene = json.loads((HERE / 'cost_accuracy.json').read_text())['scenes'].values()
-    cost = {c: [sum(s[c][i] for s in by_scene) / len(by_scene) for i in (0, 1)] for c in next(iter(by_scene))}
+    cost = {c: [statistics.median(s[c][i] for s in by_scene) for i in (0, 1)] for c in next(iter(by_scene))}
     # The text quotes the speedups of the machine it names.
     speedup = {sc: results[TEXT_MACHINE]['old'][sc] / results[TEXT_MACHINE]['new'][sc] for sc, _ in TIMING}
     # One chart per machine, on the same scale, so the machines compare by eye.
@@ -1403,7 +1403,7 @@ def stage_html(force):
 <header>
 <h1>State-of-the-art motion blur for Bevy</h1>
 <p class="byline">Aevyrie Roessler &middot; December 19, 2026</p>
-<p class="lede">I&rsquo;ve built a new motion blur for Bevy on the work behind today&rsquo;s best real-time blur, the reconstruction filters used in Unreal Engine 5 and Call of Duty, and tried to address some of the artifacts that remain in it, starting with spinning objects, which blur along curves here instead of straight lines. Throughout, I&rsquo;ve aimed to keep it friendly to the people playing: blur from turning or moving the camera can be turned down on its own (<a href="#camera">Camera motion</a>), and blur follows each frame&rsquo;s real exposure, so a higher frame rate gives a clearer image (<a href="#shutter">Shutter angle</a>). At its defaults it costs more than the blur it replaces, {cost['half'][0]:.1f} ms against {cost['old 1'][0]:.1f} on average, and gets much closer to the ground truth. Giving the old one more samples closes that gap only when the whole view pans fast (<a href="#perf">Performance</a>). Bevy’s current motion blur can only smear a moving object inside its own outline. The new filter, a Guertin 2014 reconstruction filter with Unreal 5–style velocity scatter, blurs it out over whatever is behind it. Pick a scene below: the player shows the old filter left of the divider and the new one right of it, on the same frames. Drag the divider, or pick <b>Old</b> or <b>New</b> under it to see either whole and click it to flip.</p>
+<p class="lede">I&rsquo;ve built a new motion blur for Bevy on the work behind today&rsquo;s best real-time blur, the reconstruction filters used in Unreal Engine 5 and Call of Duty, and tried to address some of the artifacts that remain in it, starting with spinning objects, which blur along curves here instead of straight lines. Throughout, I&rsquo;ve aimed to keep it friendly to the people playing: blur from turning or moving the camera can be turned down on its own (<a href="#camera">Camera motion</a>), and blur follows each frame&rsquo;s real exposure, so a higher frame rate gives a clearer image (<a href="#shutter">Shutter angle</a>). At its defaults it costs more than the blur it replaces, {cost['half'][0]:.1f} ms against {cost['old 1'][0]:.1f} (medians of four scenes), and gets much closer to the ground truth. Giving the old one more samples closes that gap only when the whole view pans fast (<a href="#perf">Performance</a>). Bevy’s current motion blur can only smear a moving object inside its own outline. The new filter, a Guertin 2014 reconstruction filter with Unreal 5–style velocity scatter, blurs it out over whatever is behind it. Pick a scene below: the player shows the old filter left of the divider and the new one right of it, on the same frames. Drag the divider, or pick <b>Old</b> or <b>New</b> under it to see either whole and click it to flip.</p>
 </header>
 <div class="show">
 {scenes}
@@ -1464,7 +1464,7 @@ def stage_html(force):
 <figure class="grid2"><video src="media/shutter.mp4" poster="media/shutter.jpg" controls loop muted playsinline preload="metadata"></video><figcaption>Left: Bevy with a 180&deg; shutter. Right: blur fixed at 30 fps. Top: 30 fps, each frame held while four 120 fps frames pass below.</figcaption></figure>
 <h2 id="perf">Performance</h2>
 <p>These plots compare accuracy and GPU time for the old filter at several sample counts and the new one at each resolution. Accuracy is how much of the error from ground truth the blur removes: 0% is the same as motion blur off, 100% is the ground truth.</p>
-{plot_figure('cost_average', 'Score against GPU time for the old filter at 1 to 8 samples, and the new one at quarter, half and full resolution.', 'Accuracy against GPU time, averaged over four scenes.')}
+{plot_figure('cost_median', 'Score against GPU time for the old filter at 1 to 8 samples, and the new one at quarter, half and full resolution.', 'Accuracy against GPU time, median of four scenes.')}
 <p>The new filter can blur at quarter, half or full resolution (<code>resolution</code>). At quarter resolution without velocity history it takes as long as the old filter with 2 samples and scores {cost['quarter, no history'][1]:.0f}% to its {cost['old 2'][1]:.0f}%, but the edges of moving objects are visibly rougher, and without the history fast-spinning objects smear past their rims. Half resolution, the default, scores {cost['half'][1]:.0f}%; full resolution costs more for no better a score.</p>
 {plot_figure('cost_scenes', 'The same, for each of the four scenes.', 'The same four scenes separately.')}
 <p>A fast camera pan is where the old filter does best, since everything moves together and nothing blurs over a still background. Given enough samples it gets as close as the new one, at 3.5&times; the time.</p>
