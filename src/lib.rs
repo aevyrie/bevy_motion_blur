@@ -93,7 +93,7 @@ const TILE_SIZE: u32 = 16;
 ///   object motion, with [`ReconstructionMotionBlur::camera_rotation_blur`] and
 ///   [`ReconstructionMotionBlur::camera_translation_blur`].
 /// - By default the blur runs on a quarter of the pixels, which is cheaper and in motion looks
-///   nearly the same. Turn off [`ReconstructionMotionBlur::half_resolution`] for the sharpest result.
+///   nearly the same. [`ReconstructionMotionBlur::resolution`] sets this.
 ///
 /// This kind of implementation has some limitations:
 /// - Only what is visible in the current frame can be revealed behind a moving object. Background
@@ -170,16 +170,9 @@ pub struct ReconstructionMotionBlur {
     ///
     /// See [`camera_rotation_blur`](Self::camera_rotation_blur).
     pub camera_translation_blur: f32,
-    /// Blur only a quarter of the pixels, and fill in the others from them.
-    ///
-    /// This makes the most expensive part of motion blur roughly four times cheaper, which matters
-    /// most when the whole screen moves. Pixels that do not move keep their full resolution detail,
-    /// but the blur itself, and the edges of moving objects, are a little softer and noisier.
-    ///
-    /// On by default: in motion the difference from full resolution is hard to see, and it is the
-    /// cheaper setting in every scene measured. Turn it off for the sharpest blur, for example in
-    /// stills.
-    pub half_resolution: bool,
+    /// The resolution of the blur. Lower ones are cheaper, which matters most when the whole screen
+    /// moves.
+    pub resolution: MotionBlurResolution,
     /// The longest blur, on each side of a pixel, as a fraction of the screen's width.
     ///
     /// Motion that would blur further than this is shortened to this length, keeping its
@@ -212,6 +205,41 @@ pub struct ReconstructionMotionBlur {
     pub velocity_history: bool,
 }
 
+/// The resolution that [`ReconstructionMotionBlur`] is computed at, relative to the camera's render target.
+///
+/// Pixels that do not move keep their full resolution detail at all of these.
+#[derive(Reflect, Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[reflect(Default, Debug, Clone, PartialEq, Hash)]
+pub enum MotionBlurResolution {
+    /// The sharpest blur, for example for stills.
+    Full,
+    /// Blur one of every 2x2 pixels, and fill in the others from them.
+    ///
+    /// The blur itself, and the edges of moving objects, are a little softer and noisier than at
+    /// full resolution. The difference is hard to see in motion.
+    #[default]
+    Half,
+    /// Blur one of every 4x4 pixels, and fill in the others from them.
+    ///
+    /// The cheapest, especially with fewer [`ReconstructionMotionBlur::samples`]. The edges of moving objects are
+    /// visibly rougher, small bright ones look blocky, and blurs of just a few pixels are left out.
+    ///
+    /// Turning off [`ReconstructionMotionBlur::velocity_history`] makes it cheaper still, but only do so if
+    /// nothing spins fast: the blur of a spinning object then smears out past its edges.
+    Quarter,
+}
+
+impl MotionBlurResolution {
+    /// How many pixels apart the blurred ones are.
+    pub(crate) fn scale(self) -> u32 {
+        match self {
+            Self::Full => 1,
+            Self::Half => 2,
+            Self::Quarter => 4,
+        }
+    }
+}
+
 impl Default for ReconstructionMotionBlur {
     fn default() -> Self {
         Self {
@@ -219,7 +247,7 @@ impl Default for ReconstructionMotionBlur {
             samples: 8,
             camera_rotation_blur: 1.0,
             camera_translation_blur: 1.0,
-            half_resolution: true,
+            resolution: MotionBlurResolution::Half,
             max_blur: 0.05,
             velocity_history: true,
         }
@@ -245,7 +273,7 @@ impl ExtractComponent<RenderApp> for ReconstructionMotionBlur {
             samples: item.samples,
             camera_rotation_blur: item.camera_rotation_blur.clamp(0.0, 1.0),
             camera_translation_blur: item.camera_translation_blur.clamp(0.0, 1.0),
-            half_resolution: item.half_resolution as u32,
+            resolution_scale: item.resolution.scale(),
             max_blur: item.max_blur.max(0.0),
             velocity_history: item.velocity_history as u32,
             ..Default::default()
@@ -260,7 +288,7 @@ pub struct MotionBlurUniform {
     samples: u32,
     pub(crate) camera_rotation_blur: f32,
     pub(crate) camera_translation_blur: f32,
-    pub(crate) half_resolution: u32,
+    resolution_scale: u32,
     max_blur: f32,
     // WebGL2 requires uniform structs to be a multiple of 16 bytes.
     pub(crate) velocity_history: u32,
@@ -268,6 +296,14 @@ pub struct MotionBlurUniform {
 }
 
 impl MotionBlurUniform {
+    pub(crate) fn resolution(&self) -> MotionBlurResolution {
+        match self.resolution_scale {
+            4 => MotionBlurResolution::Quarter,
+            2 => MotionBlurResolution::Half,
+            _ => MotionBlurResolution::Full,
+        }
+    }
+
     /// Whether the camera's motion is scaled, which needs it separated from objects' motion.
     pub(crate) fn scales_camera(&self) -> bool {
         self.camera_rotation_blur != 1.0 || self.camera_translation_blur != 1.0
@@ -299,9 +335,12 @@ pub struct MotionBlurTextures {
     /// The number of tiles.
     tile_count: Extent3d,
     /// The output of the gather pass, before the upsample or smoothing pass writes the final
-    /// image. Half resolution with [`ReconstructionMotionBlur::half_resolution`].
+    /// image. At the resolution of the blur.
     gather_output: Option<CachedTexture>,
-    /// The half resolution blur after smoothing: `SmoothedBlur` in the shader.
+    /// Copies of the scene and [`Self::prepared`] with only the pixels that are blurred. Only at
+    /// [`MotionBlurResolution::Quarter`].
+    small: Option<[CachedTexture; 2]>,
+    /// Below full resolution, the blur after smoothing: `SmoothedBlur` in the shader.
     smoothed: Option<[CachedTexture; 2]>,
 }
 
@@ -352,9 +391,12 @@ impl Plugin for ReconstructionMotionBlurPlugin {
 
         gpu_timing::install(
             render_app,
-            if std::env::var("MB_NO_SMOOTH").is_ok() && std::env::var("MB_HALFRES").is_err() {
+            if std::env::var("MB_NO_SMOOTH").is_ok()
+                && std::env::var("MB_HALFRES").is_err()
+                && std::env::var("MB_QUARTER").is_err()
+            {
                 &["prepare", "scatter", "gather"]
-            } else if std::env::var("MB_HALFRES").is_ok() {
+            } else if std::env::var("MB_HALFRES").is_ok() || std::env::var("MB_QUARTER").is_ok() {
                 &["prepare", "scatter", "gather", "smooth", "upsample"]
             } else {
                 &["prepare", "scatter", "gather", "upsample"]
@@ -382,6 +424,14 @@ fn prepare_motion_blur_textures(
         let tile_count = Extent3d {
             width: size.width.div_ceil(TILE_SIZE),
             height: size.height.div_ceil(TILE_SIZE),
+            depth_or_array_layers: 1,
+        };
+
+        let resolution = settings.resolution();
+        let low_resolution = resolution != MotionBlurResolution::Full;
+        let blur_size = Extent3d {
+            width: size.width.div_ceil(resolution.scale()),
+            height: size.height.div_ceil(resolution.scale()),
             depth_or_array_layers: 1,
         };
 
@@ -482,44 +532,41 @@ fn prepare_motion_blur_textures(
                 TextureUsages::RENDER_ATTACHMENT,
             ),
             tile_count,
-            smoothed: (settings.half_resolution != 0).then(|| {
+            small: (resolution == MotionBlurResolution::Quarter).then(|| {
+                [
+                    (
+                        "motion_blur_small_color",
+                        pipeline::LOW_RESOLUTION_BLUR_FORMAT,
+                    ),
+                    ("motion_blur_small_prepared", PREPARED_FORMAT),
+                ]
+                .map(|(label, format)| {
+                    texture(label, format, blur_size, TextureUsages::RENDER_ATTACHMENT)
+                })
+            }),
+            smoothed: low_resolution.then(|| {
                 ["motion_blur_smoothed", "motion_blur_smoothed_layer"].map(|label| {
                     texture(
                         label,
-                        pipeline::HALF_RESOLUTION_BLUR_FORMAT,
-                        Extent3d {
-                            width: size.width.div_ceil(2),
-                            height: size.height.div_ceil(2),
-                            depth_or_array_layers: 1,
-                        },
+                        pipeline::LOW_RESOLUTION_BLUR_FORMAT,
+                        blur_size,
                         TextureUsages::RENDER_ATTACHMENT,
                     )
                 })
             }),
-            gather_output: {
-                let half = settings.half_resolution != 0;
-                (half || std::env::var("MB_NO_SMOOTH").is_err()).then(|| {
-                    // TEMP-MB: env check for A/B only.
-                    texture(
-                        "motion_blur_gather_output",
-                        if half {
-                            pipeline::HALF_RESOLUTION_BLUR_FORMAT
-                        } else {
-                            view_target.main_texture_format()
-                        },
-                        if half {
-                            Extent3d {
-                                width: size.width.div_ceil(2),
-                                height: size.height.div_ceil(2),
-                                depth_or_array_layers: 1,
-                            }
-                        } else {
-                            size
-                        },
-                        TextureUsages::RENDER_ATTACHMENT,
-                    )
-                })
-            },
+            gather_output: (low_resolution || std::env::var("MB_NO_SMOOTH").is_err()).then(|| {
+                // TEMP-MB: env check for A/B only.
+                texture(
+                    "motion_blur_gather_output",
+                    if low_resolution {
+                        pipeline::LOW_RESOLUTION_BLUR_FORMAT
+                    } else {
+                        view_target.main_texture_format()
+                    },
+                    blur_size,
+                    TextureUsages::RENDER_ATTACHMENT,
+                )
+            }),
         });
     }
 }
@@ -627,7 +674,14 @@ pub fn motion_blur(
             PreparePipelines::Fragment { prepare, tile_max }
         }
     };
-    let half_smooth_pipeline = match pipeline_ids.half_smooth {
+    let low_smooth_pipeline = match pipeline_ids.low_smooth {
+        Some(id) => match pipeline_cache.get_render_pipeline(id) {
+            Some(pipeline) => Some(pipeline),
+            None => return,
+        },
+        None => None,
+    };
+    let shrink_pipeline = match pipeline_ids.shrink {
         Some(id) => match pipeline_cache.get_render_pipeline(id) {
             Some(pipeline) => Some(pipeline),
             None => return,
@@ -913,16 +967,49 @@ pub fn motion_blur(
             .clone()
     };
     let post_process = view_target.post_process_write();
+    // At quarter resolution, copy the pixels that are blurred to small textures first: see `shrink`
+    // in the shader.
+    let mut source_color = post_process.source;
+    let mut source_prepared = &textures.prepared.default_view;
+    if let (Some([color, prepared]), Some(shrink_pipeline)) = (&textures.small, shrink_pipeline) {
+        let bind_group = render_device.create_bind_group(
+            Some("motion_blur_shrink_bind_group"),
+            &pipeline_cache.get_bind_group_layout(&motion_blur_pipeline.shrink_layout),
+            &BindGroupEntries::with_indices((
+                (3, source_color),
+                (6, view_binding.clone()),
+                (7, source_prepared),
+            )),
+        );
+        let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some("motion_blur_shrink"),
+            color_attachments: &[
+                Some(color_attachment(&color.default_view)),
+                Some(color_attachment(&prepared.default_view)),
+            ],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let pass_span = diagnostics.pass_span(&mut render_pass, "motion_blur_shrink");
+        render_pass.set_render_pipeline(shrink_pipeline);
+        render_pass.set_bind_group(0, &bind_group, &[view_uniform_offset.offset]);
+        render_pass.draw(0..3, 0..1);
+        pass_span.end(&mut render_pass);
+        source_color = &color.default_view;
+        source_prepared = &prepared.default_view;
+    }
     let gather_bind_group = render_device.create_bind_group(
         Some("motion_blur_gather_bind_group"),
         &pipeline_cache.get_bind_group_layout(&motion_blur_pipeline.gather_layout),
         &BindGroupEntries::with_indices((
             (1, settings_binding.clone()),
             (2, &textures.tile_max.default_view),
-            (3, post_process.source),
+            (3, source_color),
             (5, &textures.neighbor_max.default_view),
             (6, view_binding.clone()),
-            (7, &textures.prepared.default_view),
+            (7, source_prepared),
             (9, &blue_noise_view),
             (19, &textures.cross_neighbor_max.default_view),
         )),
@@ -952,21 +1039,21 @@ pub fn motion_blur(
     }
 
     // Pass 4: smooth the sampling noise of the blur. At full resolution, that is the final image. At
-    // half resolution, the smoothing runs there too, and then the result is upscaled.
-    if let (Some(gather_output), Some([blurred, layer]), Some(half_smooth_pipeline)) = (
+    // lower ones, the smoothing runs there too, and then the result is upscaled.
+    if let (Some(gather_output), Some([blurred, layer]), Some(low_smooth_pipeline)) = (
         &textures.gather_output,
         &textures.smoothed,
-        half_smooth_pipeline,
+        low_smooth_pipeline,
     ) {
         let bind_group = render_device.create_bind_group(
             Some("motion_blur_smooth_bind_group"),
             &pipeline_cache.get_bind_group_layout(&motion_blur_pipeline.smooth_layout),
             &BindGroupEntries::with_indices((
                 (1, settings_binding.clone()),
-                (3, post_process.source),
+                (3, source_color),
                 (5, &textures.neighbor_max.default_view),
                 (6, view_binding.clone()),
-                (7, &textures.prepared.default_view),
+                (7, source_prepared),
                 (12, &gather_output.default_view),
                 (14, &motion_blur_pipeline.linear_sampler),
             )),
@@ -983,7 +1070,7 @@ pub fn motion_blur(
             multiview_mask: None,
         });
         let pass_span = diagnostics.pass_span(&mut render_pass, "motion_blur_smooth");
-        render_pass.set_render_pipeline(half_smooth_pipeline);
+        render_pass.set_render_pipeline(low_smooth_pipeline);
         render_pass.set_bind_group(
             0,
             &bind_group,

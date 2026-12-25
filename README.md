@@ -38,6 +38,9 @@ pull a median up by 2× or more. The last `MBTIMING[final]` line of each run's `
 `min`, `p10`, `med` and `p90`: in a clean run they are within about 20% of each other. If one is
 not, that run was disturbed; the other rounds usually cover for it. `--force` redoes every run.
 
+`report/plots.py` draws the report's plots of accuracy against GPU time, from the measurements in
+`report/cost_accuracy.json`.
+
 ### Results: Apple M4 Max
 
 Measured on 2026-12-14 on an Apple M4 Max with the native build (macOS 27, Metal, not the web
@@ -63,8 +66,8 @@ filter:
 MB_SCENE=jet_track MB_IMPL=new cargo run --release --example motion_blur_eval
 ```
 
-`MB_IMPL=old` uses Bevy's built-in filter instead, and `MB_HALFRES=1` runs this one at half
-resolution, its default in the report. The scene names and other `MB_*` options are in
+`MB_IMPL=old` uses Bevy's built-in filter instead. `MB_HALFRES=1` runs this one at half resolution,
+its default in the report, and `MB_QUARTER=1` at quarter resolution, its cheapest. The scene names and other `MB_*` options are in
 `examples/motion_blur_eval.rs`. Only the timed scenes' assets are fetched by
 `fetch_assets.py`; the other scenes need further downloads.
 

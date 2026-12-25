@@ -29,7 +29,7 @@ use bevy::{
     utils::default,
 };
 
-use super::MotionBlurUniform;
+use super::{MotionBlurResolution, MotionBlurUniform};
 
 /// The format of the full resolution texture holding each pixel's velocity and linear depth.
 pub(crate) const PREPARED_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
@@ -39,8 +39,9 @@ pub(crate) const HISTORY_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// Each 2x2 block's turn, from the velocity history: see `history_fit`. The same format as the
 /// history, whose output binding the prepare pass fills with a placeholder for the turns.
 pub(crate) const TURN_FORMAT: TextureFormat = HISTORY_FORMAT;
-/// The format of the half resolution blur: color, and coverage in alpha, whatever the view's format.
-pub(crate) const HALF_RESOLUTION_BLUR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+/// The format of the blur below full resolution: color, and coverage in alpha, whatever the view's
+/// format.
+pub(crate) const LOW_RESOLUTION_BLUR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// The format of the tile-resolution velocity textures.
 pub(crate) const TILE_VELOCITY_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// The depth format used to keep the largest velocity while scattering tiles.
@@ -60,13 +61,15 @@ pub struct MotionBlurPipeline {
     pub(crate) tile_max_layout: BindGroupLayoutDescriptor,
     pub(crate) scatter_layout: BindGroupLayoutDescriptor,
     pub(crate) cross_scatter_layout: BindGroupLayoutDescriptor,
+    /// Only used at [`MotionBlurResolution::Quarter`].
+    pub(crate) shrink_layout: BindGroupLayoutDescriptor,
     pub(crate) gather_layout: BindGroupLayoutDescriptor,
     /// Shared by the two smoothing passes.
     pub(crate) smooth_layout: BindGroupLayoutDescriptor,
     pub(crate) upsample_layout: BindGroupLayoutDescriptor,
     pub(crate) fullscreen_shader: FullscreenShader,
     pub(crate) shader: Handle<Shader>,
-    /// Bilinear sampler for upsampling the half resolution blur.
+    /// Bilinear sampler for upsampling the blur.
     pub(crate) linear_sampler: Sampler,
 }
 
@@ -192,6 +195,17 @@ impl MotionBlurPipeline {
                 &BindGroupLayoutEntries::with_indices(
                     ShaderStages::VERTEX_FRAGMENT,
                     ((2, texture_2d(float)), (5, texture_2d(float))),
+                ),
+            ),
+            shrink_layout: BindGroupLayoutDescriptor::new(
+                "motion_blur_shrink_layout",
+                &BindGroupLayoutEntries::with_indices(
+                    ShaderStages::FRAGMENT,
+                    (
+                        (3, texture_2d(float)),
+                        (6, uniform_buffer::<ViewUniform>(true)),
+                        (7, texture_2d(float)),
+                    ),
                 ),
             ),
             gather_layout: BindGroupLayoutDescriptor::new(
@@ -328,11 +342,13 @@ pub enum MotionBlurPass {
     CrossScatter,
     /// Blurs the image.
     Gather,
-    /// Blurs one pixel of every 2x2 block of the image, into a half resolution target.
-    HalfResolutionGather,
-    /// Smooths the sampling noise of the half resolution blur along the direction of motion.
-    HalfResolutionSmooth,
-    /// Fills in the full resolution image from the half resolution blur.
+    /// Makes small copies of what the next two passes read, at quarter resolution.
+    Shrink,
+    /// Blurs one pixel of every block of the image, into a smaller target.
+    LowResolutionGather,
+    /// Smooths the sampling noise of the blur below full resolution along the direction of motion.
+    LowResolutionSmooth,
+    /// Fills in the full resolution image from the blur at a lower one.
     Upsample,
     /// Smooths the sampling noise of the full resolution blur along the direction of motion.
     Smooth,
@@ -345,6 +361,8 @@ pub struct MotionBlurPipelineKey {
     prepare: MotionBlurPrepareKey,
     /// Whether the scatter and gather passes follow curved paths, from the velocity history.
     curved: bool,
+    /// The resolution of the blur. Only for the passes that depend on it.
+    resolution: MotionBlurResolution,
 }
 
 /// Only the prepare pass reads the multisampled prepass textures and reprojects camera motion, so
@@ -419,12 +437,15 @@ impl SpecializedRenderPipeline for MotionBlurPipeline {
     type Key = MotionBlurPipelineKey;
 
     fn specialize(&self, key: Self::Key) -> RenderPipelineDescriptor {
-        let shader_defs: Vec<ShaderDefVal> = match key.pass {
+        let mut shader_defs: Vec<ShaderDefVal> = match key.pass {
             MotionBlurPass::Prepare => key.prepare.shader_defs(),
-            MotionBlurPass::HalfResolutionGather => vec!["HALF_RESOLUTION".into()],
             _ => vec![],
         };
-        let mut shader_defs = shader_defs;
+        match key.resolution {
+            MotionBlurResolution::Full => {}
+            MotionBlurResolution::Half => shader_defs.push("HALF_RESOLUTION".into()),
+            MotionBlurResolution::Quarter => shader_defs.push("QUARTER_RESOLUTION".into()),
+        }
         if key.curved {
             shader_defs.push("CURVED_MOTION".into());
         }
@@ -504,24 +525,37 @@ impl SpecializedRenderPipeline for MotionBlurPipeline {
                 }),
                 ..default()
             },
+            MotionBlurPass::Shrink => {
+                let mut descriptor = fullscreen(
+                    "motion_blur_shrink_pipeline",
+                    &self.shrink_layout,
+                    "shrink",
+                    LOW_RESOLUTION_BLUR_FORMAT,
+                );
+                // It writes two targets, see `SmallCopies` in the shader.
+                if let Some(fragment) = &mut descriptor.fragment {
+                    fragment.targets.push(Some(PREPARED_FORMAT.into()));
+                }
+                descriptor
+            }
             MotionBlurPass::Gather => fullscreen(
                 "motion_blur_gather_pipeline",
                 &self.gather_layout,
                 "gather",
                 key.target_format,
             ),
-            MotionBlurPass::HalfResolutionGather => fullscreen(
+            MotionBlurPass::LowResolutionGather => fullscreen(
                 "motion_blur_gather_pipeline",
                 &self.gather_layout,
                 "gather",
-                HALF_RESOLUTION_BLUR_FORMAT,
+                LOW_RESOLUTION_BLUR_FORMAT,
             ),
-            MotionBlurPass::HalfResolutionSmooth => {
+            MotionBlurPass::LowResolutionSmooth => {
                 let mut descriptor = fullscreen(
                     "motion_blur_smooth_pipeline",
                     &self.smooth_layout,
-                    "smooth_half",
-                    HALF_RESOLUTION_BLUR_FORMAT,
+                    "smooth_low",
+                    LOW_RESOLUTION_BLUR_FORMAT,
                 );
                 // It writes two targets, see `SmoothedBlur` in the shader.
                 if let Some(fragment) = &mut descriptor.fragment {
@@ -566,13 +600,14 @@ pub struct MotionBlurPipelineIds {
     pub prepare: MotionBlurPreparePipelines,
     pub scatter: CachedRenderPipelineId,
     pub cross_scatter: CachedRenderPipelineId,
+    /// Makes the small copies of what the blur reads, at quarter resolution.
+    pub shrink: Option<CachedRenderPipelineId>,
     pub gather: CachedRenderPipelineId,
-    /// Fills in the full resolution image from the gather pass: an upsample with
-    /// [`ReconstructionMotionBlur::half_resolution`](crate::ReconstructionMotionBlur::half_resolution),
+    /// Fills in the full resolution image from the gather pass: an upsample below full resolution,
     /// otherwise a smoothing pass. `None` when neither runs.
     pub upsample: Option<CachedRenderPipelineId>,
-    /// Smooths the half resolution blur before the upsample.
-    pub half_smooth: Option<CachedRenderPipelineId>,
+    /// Smooths the blur before the upsample.
+    pub low_smooth: Option<CachedRenderPipelineId>,
 }
 
 pub(crate) fn prepare_motion_blur_pipelines(
@@ -589,7 +624,8 @@ pub(crate) fn prepare_motion_blur_pipelines(
             camera_blur: settings.scales_camera(),
             velocity_history: settings.velocity_history != 0 && pipeline.compute_prepare,
         };
-        let half_resolution = settings.half_resolution != 0;
+        let resolution = settings.resolution();
+        let low_resolution = resolution != MotionBlurResolution::Full;
         let mut specialize = |pass| {
             pipelines.specialize(
                 &pipeline_cache,
@@ -609,10 +645,17 @@ pub(crate) fn prepare_motion_blur_pipelines(
                             MotionBlurPass::Scatter
                                 | MotionBlurPass::CrossScatter
                                 | MotionBlurPass::Gather
-                                | MotionBlurPass::HalfResolutionGather
-                                | MotionBlurPass::HalfResolutionSmooth
+                                | MotionBlurPass::LowResolutionGather
+                                | MotionBlurPass::LowResolutionSmooth
                                 | MotionBlurPass::Smooth
                         ),
+                    resolution: match pass {
+                        MotionBlurPass::Shrink
+                        | MotionBlurPass::LowResolutionGather
+                        | MotionBlurPass::LowResolutionSmooth
+                        | MotionBlurPass::Upsample => resolution,
+                        _ => MotionBlurResolution::Full,
+                    },
                 },
             )
         };
@@ -642,13 +685,15 @@ pub(crate) fn prepare_motion_blur_pipelines(
             prepare,
             scatter: specialize(MotionBlurPass::Scatter),
             cross_scatter: specialize(MotionBlurPass::CrossScatter),
-            gather: specialize(if half_resolution {
-                MotionBlurPass::HalfResolutionGather
+            shrink: (resolution == MotionBlurResolution::Quarter)
+                .then(|| specialize(MotionBlurPass::Shrink)),
+            gather: specialize(if low_resolution {
+                MotionBlurPass::LowResolutionGather
             } else {
                 MotionBlurPass::Gather
             }),
-            half_smooth: half_resolution.then(|| specialize(MotionBlurPass::HalfResolutionSmooth)),
-            upsample: if half_resolution {
+            low_smooth: low_resolution.then(|| specialize(MotionBlurPass::LowResolutionSmooth)),
+            upsample: if low_resolution {
                 Some(specialize(MotionBlurPass::Upsample))
             } else if std::env::var("MB_NO_SMOOTH").is_err() {
                 // TEMP-MB: env check for A/B only.

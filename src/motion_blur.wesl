@@ -11,7 +11,8 @@ struct MotionBlur {
     samples: u32,
     camera_rotation_blur: f32,
     camera_translation_blur: f32,
-    half_resolution: u32,
+    /// How many pixels apart the blurred ones are.
+    resolution_scale: u32,
     /// The longest blur radius, as a fraction of the viewport's width.
     max_blur: f32,
     velocity_history: u32,
@@ -54,7 +55,8 @@ struct PreviousViewUniforms {
 @group(0) @binding(18) var turns: texture_2d<f32>;
 @group(0) @binding(17) var turns_output: texture_storage_2d<rgba16float, write>;
 
-/// Each pixel's blur velocity (xy), depth (z) and curvature (w).
+/// Each pixel's blur velocity (xy), depth (z) and curvature (w). At quarter resolution, the gather
+/// and smoothing get a small copy of it, and of `scene_texture` (see `shrink`).
 @group(0) @binding(7) var prepared: texture_2d<f32>;
 @group(0) @binding(10) var prepared_output: texture_storage_2d<rgba16float, write>;
 /// The largest velocity in each tile (xy), the smallest speed in it (z), and the curvature of the
@@ -67,8 +69,8 @@ struct PreviousViewUniforms {
 @group(0) @binding(19) var cross_neighbor_max_velocity: texture_2d<f32>;
 
 @group(0) @binding(3) var scene_texture: texture_2d<f32>;
-/// What the pass before wrote: in the smoothing pass, the gathered blur, with coverage in alpha at
-/// half resolution. In the upsample pass, `SmoothedBlur::blurred`.
+/// What the pass before wrote: in the smoothing pass, the gathered blur, with coverage in alpha
+/// below full resolution. In the upsample pass, `SmoothedBlur::blurred`.
 @group(0) @binding(12) var blur_texture: texture_2d<f32>;
 /// See `SmoothedBlur`.
 @group(0) @binding(20) var smoothed_layer: texture_2d<f32>;
@@ -92,8 +94,17 @@ struct PreviousViewUniforms {
 
 /// Must match `TILE_SIZE` in `lib.rs`.
 const TILE_SIZE: i32 = 16;
-/// How many full resolution pixels apart the blurred pixels are at half resolution.
+/// How many full resolution pixels apart the blurred pixels are, below full resolution.
+@if(!QUARTER_RESOLUTION)
 const RES_SCALE: i32 = 2;
+@if(QUARTER_RESOLUTION)
+const RES_SCALE: i32 = 4;
+/// How many full resolution pixels apart the pixels are that the gather and smoothing read. At
+/// quarter resolution they read small copies (see `shrink`).
+@if(!QUARTER_RESOLUTION)
+const SOURCE_SPACING: i32 = 1;
+@if(QUARTER_RESOLUTION)
+const SOURCE_SPACING: i32 = RES_SCALE;
 /// Blurs with a shorter radius than this, in pixels, are not visible.
 const MIN_BLUR_RADIUS: f32 = 0.5;
 /// The width of the soft depth comparison, relative to depth (or see `orthographic_height`).
@@ -140,14 +151,36 @@ fn clamp_to_viewport(coords: vec2<i32>) -> vec2<i32> {
     return clamp(coords, bounds.xy, bounds.zw - 1);
 }
 
-/// The full resolution pixel that stands for a 2x2 block when blurring at half resolution: its top
-/// left one, or for blocks just outside the viewport, the nearest one inside. Interpolating the
-/// blur at the viewport's edge reads those blocks too.
+/// The nearest pixel in the viewport that the gather and smoothing can read.
+fn source_pixel(coords: vec2<i32>) -> vec2<i32> {
+    if SOURCE_SPACING == 1 {
+        return clamp_to_viewport(coords);
+    }
+    let bounds = viewport_bounds();
+    let texel = (coords + SOURCE_SPACING / 2) / SOURCE_SPACING;
+    let first = bounds.xy / SOURCE_SPACING;
+    let last = (bounds.zw - 1) / SOURCE_SPACING;
+    return clamp_to_viewport(clamp(texel, first, last) * SOURCE_SPACING);
+}
+
+/// The scene's color at a `source_pixel`.
+fn source_color(coords: vec2<i32>) -> vec4<f32> {
+    return scene_color(coords / SOURCE_SPACING);
+}
+
+/// The `prepared` data of a `source_pixel`.
+fn source_prepared(coords: vec2<i32>) -> vec4<f32> {
+    return textureLoad(prepared, coords / SOURCE_SPACING, 0);
+}
+
+/// The pixel that is blurred for a block of `RES_SCALE` by `RES_SCALE` pixels: its top left one, or
+/// for blocks just outside the viewport, the nearest one inside. Interpolating the blur at the
+/// viewport's edge reads those blocks too.
 fn block_pixel(block: vec2<i32>) -> vec2<i32> {
     return clamp_to_viewport(block * RES_SCALE);
 }
 
-/// Whether a 2x2 block is in the viewport or borders it.
+/// Whether a block is in the viewport or borders it.
 fn block_near_viewport(block: vec2<i32>) -> bool {
     return all(abs(block * RES_SCALE - block_pixel(block)) <= vec2(RES_SCALE));
 }
@@ -225,9 +258,11 @@ fn not_in_front(center_depth: f32, tap_depth: f32) -> f32 {
     return saturate(2.0 - 2.0 * depth_in_front(center_depth, tap_depth));
 }
 
-/// How much a pixel shows its own full resolution detail rather than its own blur.
+/// How much a pixel shows its own full resolution detail rather than its own blur. At quarter
+/// resolution, slow pixels do too: the blurred pixels are too far apart to show such a short blur,
+/// and would only make it soft.
 fn static_weight(velocity: vec2<f32>) -> f32 {
-    return saturate(1.0 + MIN_BLUR_RADIUS - length(velocity));
+    return saturate(1.0 + MIN_BLUR_RADIUS - length(velocity) / f32(SOURCE_SPACING));
 }
 
 /// The shutter angle is the fraction of the frame that the shutter is open.
@@ -1096,6 +1131,26 @@ fn cross_scatter_fragment(in: ScatterOutput) -> @location(0) vec4<f32> {
 }
 
 // -------------------------------------------------------------------------------------------------
+// Copies the pixels that are blurred at quarter resolution, and their `prepared` data, to small
+// textures for the gather and smoothing to read.
+//
+// Most of the cost of those passes is reading memory. Few samples of a blur are close together, so
+// in full resolution textures nearly every one has to fetch a different part of them, and blurring
+// fewer pixels hardly helps.
+// -------------------------------------------------------------------------------------------------
+
+struct SmallCopies {
+    @location(0) color: vec4<f32>,
+    @location(1) prepared: vec4<f32>,
+}
+
+@fragment
+fn shrink(@builtin(position) position: vec4<f32>) -> SmallCopies {
+    let p = block_pixel(vec2<i32>(position.xy));
+    return SmallCopies(scene_color(p), textureLoad(prepared, p, 0));
+}
+
+// -------------------------------------------------------------------------------------------------
 // The reconstruction filter. For each pixel, it samples along two directions: that of the dominant
 // velocity, which finds things that blur over the pixel, and the pixel's own, which finds what its
 // blur uncovers. Samples in front whose path passes over the pixel form a foreground layer. The
@@ -1111,8 +1166,11 @@ fn cross_scatter_fragment(in: ScatterOutput) -> @location(0) vec4<f32> {
 /// How much faster than `MIN_BLUR_RADIUS`, in pixels, a pixel must be for its own velocity to fully
 /// set its second sampling direction.
 const CENTER_DIRECTION_THRESHOLD: f32 = 1.5;
+/// A path that misses the pixel by up to this many pixels passes over it. When the pixels that it
+/// can start from are farther apart than that, by up to half of their spacing, or edges would fray.
+const HIT_MISS: f32 = max(1.0, 0.5 * f32(SOURCE_SPACING));
 /// A path that misses the pixel by this many pixels does not pass over it at all.
-const MAX_MISS: f32 = 2.0;
+const MAX_MISS: f32 = 2.0 * HIT_MISS;
 /// The most that a sample counts for passing over the pixel faster than the samples are spread.
 /// More would let a single sample stand out as noise.
 const MAX_DENSITY: f32 = 4.0;
@@ -1180,7 +1238,7 @@ fn uniform_blur(
     for (var i = 0u; i < sample_count; i++) {
         let t = mix(-1.0, 1.0, (f32(i) + noise) / f32(sample_count));
         let offset = along_path(direction, t * radius, neighborhood.z);
-        sum += scene_color(clamp_to_viewport(p + vec2<i32>(round(offset))));
+        sum += source_color(source_pixel(p + vec2<i32>(round(offset))));
     }
     return sum / (f32(sample_count) + 1.0);
 }
@@ -1269,8 +1327,8 @@ fn move_onto_path(from_point: Passing, p: vec2<i32>) -> Passing {
     let direction = sample_path(from_point.data).xy;
     let sideways = vec2<i32>(round(perpendicular(direction) * from_point.miss));
     var to: Passing;
-    to.coords = clamp_to_viewport(from_point.coords - sideways);
-    to.data = textureLoad(prepared, to.coords, 0);
+    to.coords = source_pixel(from_point.coords - sideways);
+    to.data = source_prepared(to.coords);
     // Something static there is not what moves over the pixel. Right beside the pixel it would
     // count as the surface the pixel is on, and leave a seam around the object's outline.
     let moving = length(to.data.xy) >= MIN_BLUR_RADIUS;
@@ -1280,7 +1338,7 @@ fn move_onto_path(from_point: Passing, p: vec2<i32>) -> Passing {
 
 /// Whether moving again could help: the path still misses, and there is a path to follow.
 fn still_misses(point: Passing) -> bool {
-    return abs(point.miss) > 1.0 && length(point.data.xy) >= MIN_BLUR_RADIUS;
+    return abs(point.miss) > HIT_MISS && length(point.data.xy) >= MIN_BLUR_RADIUS;
 }
 
 /// The point at or near a sample whose blur may pass over pixel `p`.
@@ -1331,12 +1389,12 @@ fn mean_nearness(distance: f32, radius: f32, width: f32) -> f32 {
     return (ahead - behind) / (2.0 * radius);
 }
 
-/// The output of the pass. At half resolution, alpha carries how much of the pixel is covered by
+/// The output of the pass. Below full resolution, alpha carries how much of the pixel is covered by
 /// something in front blurred over it, from which the smoothing separates that from a static
-/// pixel's own color.
-/// The color's own alpha is lost, so turn it off for cameras with a transparent clear color.
+/// pixel's own color. That leaves no room for the color's own alpha, so cameras with a
+/// transparent clear color use full resolution.
 fn gathered(color: vec4<f32>, coverage: f32) -> vec4<f32> {
-    @if(HALF_RESOLUTION) {
+    @if(HALF_RESOLUTION || QUARTER_RESOLUTION) {
         return vec4(color.rgb, coverage);
     }
     return color;
@@ -1389,17 +1447,17 @@ fn center_sampling(
 fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     var p = vec2<i32>(position.xy);
     var outside = !in_viewport(p);
-    @if(HALF_RESOLUTION) {
+    @if(HALF_RESOLUTION || QUARTER_RESOLUTION) {
         outside = !block_near_viewport(p);
         p = block_pixel(p);
     }
-    let center_color = scene_color(p);
+    let center_color = source_color(p);
     if outside {
         return gathered(center_color, 0.0);
     }
 
-    // At half resolution, index the noise by the half resolution pixel: skipping every other texel
-    // would lose how evenly it is spread.
+    // Below full resolution, index the noise by the blurred pixel: skipping texels would lose how
+    // evenly it is spread.
     let tile = jittered_tile(p, tile_noise(floor(position.xy)));
     let neighborhood = tile_velocity_at(textureLoad(neighbor_max_velocity, tile, 0), tile, p);
     let v_max = neighborhood.xy;
@@ -1409,11 +1467,20 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     var sample_count = gather_sample_count(v_max_length);
-    let center = textureLoad(prepared, p, 0);
+    let center = source_prepared(p);
     let smoothing = smoothing_path(center, v_max, v_max_length, neighborhood.z, f32(sample_count));
     let noise = sample_noise(floor(position.xy), smoothing.direction);
 
     if uniform_motion_along(p, v_max, v_max_length) {
+        @if(QUARTER_RESOLUTION) {
+            // See `background_color` below. A slow camera moves the whole screen like this.
+            let detail = static_weight(v_max);
+            if detail == 1.0 {
+                return gathered(center_color, 0.0);
+            }
+            let blur = uniform_blur(p, center_color, neighborhood, sample_count, noise);
+            return gathered(mix(blur, center_color, detail), 1.0 - detail);
+        }
         return gathered(uniform_blur(p, center_color, neighborhood, sample_count, noise), 1.0);
     }
 
@@ -1465,17 +1532,17 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         let curvature = select(neighborhood.z, own.curvature, along_center);
         let sample_distance = abs(t) * extent;
         let offset = along_path(direction, t * extent, curvature);
-        let sample_coords = clamp_to_viewport(p + vec2<i32>(round(offset)));
-        let sample_data = textureLoad(prepared, sample_coords, 0);
+        let sample_coords = source_pixel(p + vec2<i32>(round(offset)));
+        let sample_data = source_prepared(sample_coords);
         let sample_length = max(length(sample_data.xy), MIN_BLUR_RADIUS);
-        let sample_color = scene_color(sample_coords);
+        let sample_color = source_color(sample_coords);
 
         let can_reach = sample_distance <= sample_length + 1.0;
         let passing = find_passing(sample_coords, sample_data, can_reach, p, center_static);
         var passing_color = sample_color;
         var passing_distance = sample_distance;
         if any(passing.coords != sample_coords) {
-            passing_color = scene_color(passing.coords);
+            passing_color = source_color(passing.coords);
             passing_distance = length(vec2<f32>(p - passing.coords));
         }
         let passing_length = max(length(passing.data.xy), MIN_BLUR_RADIUS);
@@ -1485,7 +1552,7 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         // a weight of one: they are the surface beside the pixel.
         let passing_moving = saturate(passing_length - MIN_BLUR_RADIUS);
         let density = mix(1.0, min(extent / passing_length, MAX_DENSITY), passing_moving);
-        let hits = saturate(MAX_MISS - abs(passing.miss));
+        let hits = saturate((MAX_MISS - abs(passing.miss)) / HIT_MISS);
         let passes = reaches(passing_distance, passing_length) * hits * density;
         // At the same depth, a sample is half in front and half behind. That is the center's own
         // surface, so its half in front belongs to the background layer. As coverage, it would
@@ -1536,7 +1603,12 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         same_samples,
     ) / strata, 1.0);
     let foreground_color = foreground_sum / max(foreground_weight, 1e-6);
-    let background_color = background_sum / background_weight;
+    var background_color = background_sum / background_weight;
+    @if(QUARTER_RESOLUTION) {
+        // The upsampling shows slow pixels in full detail. Leaving their own blur in here would add
+        // it to that, as if it was something else passing over them.
+        background_color = mix(background_color, center_color, static_weight(center.xy));
+    }
     let color = mix(background_color, foreground_color, coverage);
     return gathered(color, coverage);
 }
@@ -1549,15 +1621,15 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 /// The most taps on each side of the center. It takes many to average out a small bright object
 /// that only some of the gather's samples hit.
 const FULL_TAPS: i32 = 8;
-/// The same at half resolution, where the taps are a blurred pixel apart: enough for the longest
+/// The same below full resolution, where the taps are a blurred pixel apart: enough for the longest
 /// blurs.
-const HALF_TAPS: i32 = 16;
+const LOW_TAPS: i32 = 16;
 
 /// Samples closer together than this, in pixels, leave no noise to smooth.
 const MIN_STRATUM: f32 = 1.5;
-/// The least that blur is smoothed, in pixels: at half resolution, the grid of the blurred pixels
-/// would show otherwise.
-const MIN_REACH: f32 = 2.0;
+/// The least that blur is smoothed, in pixels: below full resolution, the grid of the blurred
+/// pixels would show otherwise.
+const MIN_REACH: f32 = f32(RES_SCALE);
 
 /// The blur added over a static neighbor (its color `blurred` against its own `sharp` color),
 /// carried over to a static pixel of color `center`. Darkening is carried over as the fraction of
@@ -1674,8 +1746,8 @@ fn smooth_full(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32>
     return vec4(max(color.rgb, vec3(0.0)), saturate(color.a));
 }
 
-/// The finished blur at half resolution. A moving pixel shows `blurred`. A static one keeps its own
-/// full resolution detail under `layer`, which is what is blurred over it.
+/// The finished blur below full resolution. A moving pixel shows `blurred`. A static one keeps its
+/// own full resolution detail under `layer`, which is what is blurred over it.
 struct SmoothedBlur {
     /// The blurred color, and in alpha how much `layer` is known: not inside something moving.
     @location(0) blurred: vec4<f32>,
@@ -1683,7 +1755,7 @@ struct SmoothedBlur {
     @location(1) layer: vec4<f32>,
 }
 
-/// One tap of the smoothing at half resolution: the blurred color, the velocity and depth of the
+/// One tap of the smoothing below full resolution: the blurred color, the velocity and depth of the
 /// surface there, and what is blurred over it if it is static, as color premultiplied by coverage
 /// in alpha.
 struct Tap {
@@ -1702,26 +1774,26 @@ fn layer_from_blur(gathered: vec4<f32>, sharp: vec3<f32>) -> vec4<f32> {
 /// With `whole_texel`, reads the nearest blurred pixel instead of interpolating. A static center
 /// needs that to tell surfaces apart (see `not_in_front`): halfway between two, the blur is a mix
 /// of both. Something moving is blurred anyway, and there interpolating leaves less noise.
-fn read_tap(position: vec2<i32>, whole_texel: bool, half_size: vec2<i32>) -> Tap {
+fn read_tap(position: vec2<i32>, whole_texel: bool, blur_size: vec2<i32>) -> Tap {
     let snapped = (position + RES_SCALE / 2) / RES_SCALE * RES_SCALE;
     let nearest = clamp_to_viewport(select(position, snapped, whole_texel));
-    let q = min(nearest, (half_size - 1) * RES_SCALE);
-    let surface = textureLoad(prepared, q, 0);
-    let uv = (vec2<f32>(q) / f32(RES_SCALE) + 0.5) / vec2<f32>(half_size);
+    let q = min(nearest, (blur_size - 1) * RES_SCALE);
+    let surface = source_prepared(q);
+    let uv = (vec2<f32>(q) / f32(RES_SCALE) + 0.5) / vec2<f32>(blur_size);
     let gathered = textureSampleLevel(blur_texture, linear_sampler, uv, 0.0);
     var tap: Tap;
     tap.blurred = gathered.rgb;
     tap.velocity = surface.xy;
     tap.depth = surface.z;
-    tap.layer = layer_from_blur(gathered, scene_color(q).rgb);
+    tap.layer = layer_from_blur(gathered, source_color(q).rgb);
     tap.static_weight = static_weight(surface.xy);
     return tap;
 }
 
-/// Smooths the half resolution blur, at half resolution.
+/// Smooths the blur below full resolution, at its own resolution.
 @fragment
-fn smooth_half(@builtin(position) position: vec4<f32>) -> SmoothedBlur {
-    let half_size = vec2<i32>(textureDimensions(blur_texture));
+fn smooth_low(@builtin(position) position: vec4<f32>) -> SmoothedBlur {
+    let blur_size = vec2<i32>(textureDimensions(blur_texture));
     let block = vec2<i32>(position.xy);
     let p = block_pixel(block);
     let gathered = textureLoad(blur_texture, block, 0);
@@ -1731,7 +1803,7 @@ fn smooth_half(@builtin(position) position: vec4<f32>) -> SmoothedBlur {
         return SmoothedBlur(vec4(gathered.rgb, 1.0), vec4(0.0));
     }
 
-    let center = textureLoad(prepared, p, 0);
+    let center = source_prepared(p);
     let center_static = static_weight(center.xy);
     let dominant = tile_velocity_at(tile_data, tile, p);
     let v_max_length = length(dominant.xy);
@@ -1741,7 +1813,7 @@ fn smooth_half(@builtin(position) position: vec4<f32>) -> SmoothedBlur {
     // The center tap. The others come in mirrored pairs.
     var blurred = gathered.rgb;
     var blurred_weight = 1.0;
-    var layer = layer_from_blur(gathered, scene_color(p).rgb) * center_static;
+    var layer = layer_from_blur(gathered, source_color(p).rgb) * center_static;
     var layer_weight = center_static;
     // The same without pairing the taps, for when no pair is static on both sides, as next to
     // something moving.
@@ -1753,15 +1825,15 @@ fn smooth_half(@builtin(position) position: vec4<f32>) -> SmoothedBlur {
         let radius = max(0.5 * path.stratum, f32(RES_SCALE));
         let stratum_per_radius = 4.0 / sample_count;
         let center_reach = smoothing_reach(center.xy, path.direction, stratum_per_radius);
-        let taps = clamp(i32(ceil(radius / f32(RES_SCALE))), 1, HALF_TAPS);
+        let taps = clamp(i32(ceil(radius / f32(RES_SCALE))), 1, LOW_TAPS);
         for (var i = 1; i <= taps; i++) {
             let distance = f32(i) / f32(taps) * radius;
             // Trapezoid rule: the two ends are one stratum apart, so they share a weight.
             let window = select(1.0, 0.5, i == taps);
             let offsets = smoothing_offsets(path, distance);
             // Not a loop over an array: dynamic indexing can move it to slow memory.
-            let plus = read_tap(p + offsets.xy, center_static >= 0.5, half_size);
-            let minus = read_tap(p + offsets.zw, center_static >= 0.5, half_size);
+            let plus = read_tap(p + offsets.xy, center_static >= 0.5, blur_size);
+            let minus = read_tap(p + offsets.zw, center_static >= 0.5, blur_size);
             let plus_reach = smoothing_reach(plus.velocity, path.direction, stratum_per_radius);
             let plus_weight = window
                 * smoothing_weight(center_reach, plus_reach, center.z, plus.depth, distance);
@@ -1793,25 +1865,63 @@ fn smooth_half(@builtin(position) position: vec4<f32>) -> SmoothedBlur {
 }
 
 // -------------------------------------------------------------------------------------------------
-// Fills in the full resolution image from the smoothed half resolution blur (see `SmoothedBlur`).
+// Fills in the full resolution image from the smoothed lower resolution blur (see
+// `SmoothedBlur`).
 // -------------------------------------------------------------------------------------------------
+
+/// How much a blurred pixel counts when interpolating. At quarter resolution, brighter ones count
+/// less: otherwise everything beside something much brighter than white would be white too, and
+/// show the grid of the blurred pixels.
+fn brightness_weight(color: vec3<f32>) -> f32 {
+    @if(QUARTER_RESOLUTION) {
+        return 1.0 / (1.0 + max(color.r, max(color.g, color.b)));
+    }
+    return 1.0;
+}
+
+/// Where full resolution pixel `p` is in the blur's textures. Blurred pixel `q` sits at full
+/// resolution pixel `q * RES_SCALE`.
+fn blur_uv(p: vec2<i32>) -> vec2<f32> {
+    return (vec2<f32>(p) / f32(RES_SCALE) + 0.5) / vec2<f32>(textureDimensions(blur_texture));
+}
+
+/// The blurred color, interpolated like the bilinear filter does, but with `brightness_weight`.
+@if(QUARTER_RESOLUTION)
+fn weighted_blur(p: vec2<i32>) -> vec3<f32> {
+    let blur_size = vec2<i32>(textureDimensions(blur_texture));
+    let base = p / RES_SCALE;
+    let f = vec2<f32>(p - base * RES_SCALE) / f32(RES_SCALE);
+    var sum = vec3(0.0);
+    var sum_weight = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let corner = vec2(i & 1, i >> 1u);
+        let share = mix(1.0 - f, f, vec2<f32>(corner));
+        let color = textureLoad(blur_texture, min(base + corner, blur_size - 1), 0).rgb;
+        let weight = share.x * share.y * brightness_weight(color);
+        sum += color * weight;
+        sum_weight += weight;
+    }
+    return sum / sum_weight;
+}
 
 /// What is blurred over a static pixel: the smoothed layer, interpolated like the bilinear filter
 /// does, but without the blurred pixels on something in front (see `not_in_front`).
 fn layer_over(p: vec2<i32>, depth: f32) -> vec4<f32> {
-    let half_size = vec2<i32>(textureDimensions(smoothed_layer));
+    let blur_size = vec2<i32>(textureDimensions(smoothed_layer));
     let base = p / RES_SCALE;
     let f = vec2<f32>(p - base * RES_SCALE) / f32(RES_SCALE);
     var sum = vec4(0.0);
     var known = 0.0;
     for (var i = 0; i < 4; i++) {
         let corner = vec2(i & 1, i >> 1u);
-        let q = min(base + corner, half_size - 1);
+        let q = min(base + corner, blur_size - 1);
         let share = mix(1.0 - f, f, vec2<f32>(corner));
         let q_depth = textureLoad(prepared, block_pixel(q), 0).z;
+        let layer = textureLoad(smoothed_layer, q, 0);
         // Never quite zero, for a pixel with something in front on all sides.
-        let weight = share.x * share.y * (not_in_front(depth, q_depth) + 1e-3);
-        sum += textureLoad(smoothed_layer, q, 0) * weight;
+        let weight = share.x * share.y * (not_in_front(depth, q_depth) + 1e-3)
+            * brightness_weight(layer.rgb);
+        sum += layer * weight;
         known += textureLoad(blur_texture, q, 0).a * weight;
     }
     return sum / max(known, 1e-6);
@@ -1825,15 +1935,25 @@ fn upsample(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     if length(tile_data.xy) < MIN_BLUR_RADIUS || !in_viewport(p) {
         return sharp;
     }
-    // Blurred pixel `q` sits at full resolution pixel `q * RES_SCALE`.
-    let uv = (vec2<f32>(p) / f32(RES_SCALE) + 0.5) / vec2<f32>(textureDimensions(blur_texture));
-    let blurred = textureSampleLevel(blur_texture, linear_sampler, uv, 0.0);
+    var blurred = textureSampleLevel(blur_texture, linear_sampler, blur_uv(p), 0.0);
     let center = textureLoad(prepared, p, 0);
-    let keep_detail = static_weight(center.xy);
-    if keep_detail == 0.0 || blurred.a <= 1e-3 {
-        return vec4(max(blurred.rgb, vec3(0.0)), sharp.a);
+    var keep_detail = static_weight(center.xy);
+    if blurred.a <= 1e-3 {
+        keep_detail = 0.0;
     }
-    let layer = layer_over(p, center.z);
-    let over = sharp.rgb * (1.0 - layer.a) + layer.rgb;
+    var over = sharp.rgb;
+    if keep_detail > 0.0 {
+        // Most static and slow pixels have nothing blurred over them. This one read finds that out.
+        let nearby = textureSampleLevel(smoothed_layer, linear_sampler, blur_uv(p), 0.0);
+        if any(nearby != vec4(0.0)) {
+            let layer = layer_over(p, center.z);
+            over = sharp.rgb * (1.0 - layer.a) + layer.rgb;
+        } else if keep_detail == 1.0 {
+            return sharp;
+        }
+    }
+    @if(QUARTER_RESOLUTION) {
+        blurred = vec4(weighted_blur(p), blurred.a);
+    }
     return vec4(max(mix(blurred.rgb, over, keep_detail), vec3(0.0)), sharp.a);
 }

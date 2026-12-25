@@ -82,7 +82,10 @@
     <input type="range" id="samples" min="0" max="6" step="1">
   </div>
   <div id="new-only">
-    <label class="check"><input type="checkbox" id="half"> Half resolution</label>
+    <div class="row">
+      <label><span>Resolution</span><span id="resolution-v"></span></label>
+      <input type="range" id="resolution" min="0" max="2" step="1">
+    </div>
     <div class="row">
       <label><span>Camera blur</span><span id="camblur-v"></span></label>
       <input type="range" id="camblur" min="0" max="1" step="0.05">
@@ -133,6 +136,8 @@ const SCENES = [
   ['motion', 'Motion graphics'],
 ];
 const SAMPLES = [1, 2, 4, 8, 16, 32, 64];
+// How many pixels apart the blurred ones are, from the cheapest to the sharpest.
+const RESOLUTIONS = [4, 2, 1];
 const SAVED = 'mb-settings';
 
 const $ = (id) => document.getElementById(id);
@@ -164,7 +169,7 @@ function save() {
     impl: state.impl === 'new' ? 1 : 0,
     shutter: state.shutter,
     samples: state.samples,
-    half: state.half ? 1 : 0,
+    resolution: state.resolution,
     camblur: state.camblur,
     aa: state.aa,
     speed: state.speed,
@@ -176,7 +181,7 @@ function save() {
 function restore() {
   const saved = JSON.parse(sessionStorage.getItem(SAVED) || 'null');
   if (!saved) return;
-  for (const key of ['half', 'camblur', 'shutter', 'samples', 'aa', 'speed', 'impl']) {
+  for (const key of ['resolution', 'camblur', 'shutter', 'samples', 'aa', 'speed', 'impl']) {
     if (key in saved) mb_set(key, saved[key]);
   }
 }
@@ -188,12 +193,12 @@ function slider(id, name, fromSlider) {
 }
 slider('shutter', 'shutter', (v) => v);
 slider('samples', 'samples', (v) => SAMPLES[v]);
+slider('resolution', 'resolution', (v) => RESOLUTIONS[v]);
 slider('camblur', 'camblur', (v) => v);
 slider('speed', 'speed', (v) => 2 ** v);
 slider('frame', 'seek', (v) => v);
 window.addEventListener('pointerup', () => { dragging = null; save(); });
 
-$('half').onchange = (e) => { set('half', e.target.checked ? 1 : 0); };
 for (const id of ['impl', 'aa']) {
   for (const b of $(id).querySelectorAll('button')) {
     b.onclick = () => set(id, Number(b.dataset.v));
@@ -236,10 +241,10 @@ function show() {
   };
   put('shutter', state.shutter, fmt(state.shutter));
   put('samples', Math.max(0, SAMPLES.indexOf(state.samples)), state.samples);
+  put('resolution', RESOLUTIONS.indexOf(state.resolution), { 1: 'Full', 2: 'Half', 4: 'Quarter' }[state.resolution]);
   put('camblur', state.camblur, fmt(state.camblur));
   put('speed', Math.round(Math.log2(state.speed)), state.speed + 'x');
   put('frame', state.frame, state.frame);
-  $('half').checked = state.half;
   $('new-only').classList.toggle('disabled', state.impl !== 'new');
   $('pause').textContent = state.paused ? 'Play' : 'Pause';
   $('resetview').disabled = !state.orbit;

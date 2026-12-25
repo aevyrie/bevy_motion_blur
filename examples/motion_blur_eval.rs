@@ -22,7 +22,9 @@ use bevy::{
     prelude::*,
     world_serialization::WorldAsset,
 };
-use bevy_mb_reconstruction::{ReconstructionMotionBlur, ReconstructionMotionBlurPlugin};
+use bevy_mb_reconstruction::{
+    MotionBlurResolution, ReconstructionMotionBlur, ReconstructionMotionBlurPlugin,
+};
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "motion_blur_eval/gpu_queue.rs"]
 mod gpu_queue;
@@ -657,10 +659,15 @@ fn setup_camera(
             let both = env("MB_CAMBLUR").unwrap_or(1.0);
             motion_blur.camera_rotation_blur = env("MB_CAMROT").unwrap_or(both);
             motion_blur.camera_translation_blur = env("MB_CAMMOVE").unwrap_or(both);
-            // The report's runs pick the resolution with MB_HALFRES. The web demo has no
-            // environment, so it starts at the plugin's default.
-            motion_blur.half_resolution =
-                std::env::var("MB_HALFRES").is_ok() || cfg!(target_arch = "wasm32");
+            // The report's runs pick the resolution with MB_HALFRES or MB_QUARTER. The web demo has
+            // no environment, so it starts at the plugin's default.
+            motion_blur.resolution = if std::env::var("MB_QUARTER").is_ok() {
+                MotionBlurResolution::Quarter
+            } else if std::env::var("MB_HALFRES").is_ok() || cfg!(target_arch = "wasm32") {
+                MotionBlurResolution::Half
+            } else {
+                MotionBlurResolution::Full
+            };
             motion_blur.velocity_history = std::env::var("MB_HISTORY").is_ok();
             camera.insert(motion_blur);
         }
@@ -1074,30 +1081,43 @@ fn play_controls(
     if let Some(blur) = new_blur.as_mut() {
         label = "NEW motion blur (plugin)";
         if keys.just_pressed(KeyCode::KeyH) {
-            blur.half_resolution = !blur.half_resolution;
+            blur.resolution = match blur.resolution {
+                MotionBlurResolution::Full => MotionBlurResolution::Half,
+                MotionBlurResolution::Half => MotionBlurResolution::Quarter,
+                MotionBlurResolution::Quarter => MotionBlurResolution::Full,
+            };
         }
         if keys.just_pressed(KeyCode::KeyC) {
             let v = if blur.camera_rotation_blur > 0.0 { 0.0 } else { 1.0 };
             blur.camera_rotation_blur = v;
             blur.camera_translation_blur = v;
         }
-        if let Some(v) = web("half") {
-            blur.half_resolution = v > 0.0;
+        if let Some(v) = web("resolution") {
+            blur.resolution = match v as u32 {
+                4 => MotionBlurResolution::Quarter,
+                2 => MotionBlurResolution::Half,
+                _ => MotionBlurResolution::Full,
+            };
         }
         if let Some(v) = web("camblur") {
             blur.camera_rotation_blur = v.clamp(0.0, 1.0);
             blur.camera_translation_blur = v.clamp(0.0, 1.0);
         }
         extra = format!(
-            "\nH  half resolution: {}\nC  camera blur: {}",
-            blur.half_resolution, blur.camera_rotation_blur
+            "\nH  resolution: {:?}\nC  camera blur: {}",
+            blur.resolution, blur.camera_rotation_blur
         );
     }
-    let (half, camblur) = new_blur
-        .as_ref()
-        .map_or((false, 0.0), |b| (b.half_resolution, b.camera_rotation_blur));
+    let (resolution, camblur) = new_blur.as_ref().map_or((1, 0.0), |b| {
+        let resolution = match b.resolution {
+            MotionBlurResolution::Full => 1,
+            MotionBlurResolution::Half => 2,
+            MotionBlurResolution::Quarter => 4,
+        };
+        (resolution, b.camera_rotation_blur)
+    });
     *WEB_STATE.lock().unwrap() = format!(
-        r#"{{"impl":"{}","frame":{},"loading":{},"shutter":{},"samples":{},"speed":{},"paused":{},"half":{},"camblur":{},"aa":{},"orbit":{}}}"#,
+        r#"{{"impl":"{}","frame":{},"loading":{},"shutter":{},"samples":{},"speed":{},"paused":{},"resolution":{},"camblur":{},"aa":{},"orbit":{}}}"#,
         if new_blur.is_some() { "new" } else { "old" },
         scene_frame.unwrap_or(0),
         scene_frame.is_none(),
@@ -1105,7 +1125,7 @@ fn play_controls(
         samples,
         scale,
         play.paused,
-        half,
+        resolution,
         camblur,
         anti_aliasing.single().map_or(0, |(taa, smaa)| if taa { 2 } else if smaa { 1 } else { 0 }),
         orbit.0.is_some(),
