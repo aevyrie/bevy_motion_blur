@@ -18,8 +18,8 @@ use bevy::{
             StencilState, StorageTextureAccess, TextureFormat, TextureSampleType, TextureUsages,
             VertexState,
             binding_types::{
-                sampler, texture_2d, texture_2d_array, texture_2d_multisampled, texture_depth_2d,
-                texture_storage_2d, uniform_buffer,
+                sampler, texture_2d, texture_2d_array, texture_2d_multisampled, texture_storage_2d,
+                uniform_buffer,
             },
         },
         renderer::{RenderAdapter, RenderDevice},
@@ -66,8 +66,6 @@ pub struct MotionBlurPipeline {
     pub(crate) upsample_layout: BindGroupLayoutDescriptor,
     pub(crate) fullscreen_shader: FullscreenShader,
     pub(crate) shader: Handle<Shader>,
-    /// Nearest-neighbor sampler for reading depth, which WebGL2 cannot `textureLoad`.
-    pub(crate) depth_sampler: Sampler,
     /// Bilinear sampler for upsampling the half resolution blur.
     pub(crate) linear_sampler: Sampler,
 }
@@ -77,21 +75,18 @@ impl MotionBlurPipeline {
         fullscreen_shader: FullscreenShader,
         shader: Handle<Shader>,
         compute_prepare: bool,
-        depth_sampler: Sampler,
         linear_sampler: Sampler,
     ) -> Self {
         let float = TextureSampleType::Float { filterable: false };
 
         let prepare_layout = |multisampled: bool, camera_blur: bool| {
-            // Single-sampled depth is read through a sampler: WebGL2 cannot `textureLoad` depth
-            // textures, but can sample them.
             let (motion_vectors, depth) = if multisampled {
                 (
                     texture_2d_multisampled(float),
                     texture_2d_multisampled(float),
                 )
             } else {
-                (texture_2d(float), texture_depth_2d())
+                (texture_2d(float), texture_2d(float))
             };
             let label = match (multisampled, camera_blur) {
                 (false, false) => "motion_blur_prepare_layout",
@@ -104,7 +99,6 @@ impl MotionBlurPipeline {
                 (1, uniform_buffer::<MotionBlurUniform>(true)),
                 (4, depth),
                 (6, uniform_buffer::<ViewUniform>(true)),
-                (13, sampler(SamplerBindingType::NonFiltering)),
             );
             let previous_view = (8, uniform_buffer::<PreviousViewData>(true));
             // The compute shader writes its outputs to storage textures, while the fragment shader
@@ -142,7 +136,6 @@ impl MotionBlurPipeline {
                         entries.1,
                         entries.2,
                         entries.3,
-                        entries.4,
                         previous_view,
                         outputs.0,
                         outputs.1,
@@ -156,21 +149,14 @@ impl MotionBlurPipeline {
                 (true, false) => BindGroupLayoutEntries::with_indices(
                     ShaderStages::COMPUTE,
                     (
-                        entries.0, entries.1, entries.2, entries.3, entries.4, outputs.0,
-                        outputs.1, history.0, history.1, history.2, history.3,
+                        entries.0, entries.1, entries.2, entries.3, outputs.0, outputs.1,
+                        history.0, history.1, history.2, history.3,
                     ),
                 )
                 .to_vec(),
                 (false, true) => BindGroupLayoutEntries::with_indices(
                     ShaderStages::FRAGMENT,
-                    (
-                        entries.0,
-                        entries.1,
-                        entries.2,
-                        entries.3,
-                        entries.4,
-                        previous_view,
-                    ),
+                    (entries.0, entries.1, entries.2, entries.3, previous_view),
                 )
                 .to_vec(),
                 (false, false) => {
@@ -182,7 +168,6 @@ impl MotionBlurPipeline {
 
         Self {
             compute_prepare,
-            depth_sampler,
             linear_sampler,
             prepare_layouts: [
                 [prepare_layout(false, false), prepare_layout(false, true)],
@@ -314,10 +299,6 @@ pub(crate) fn init_motion_blur_pipeline(
         fullscreen_shader.clone(),
         shader,
         compute_prepare,
-        render_device.create_sampler(&SamplerDescriptor {
-            label: Some("motion_blur_depth_sampler"),
-            ..default()
-        }),
         render_device.create_sampler(&SamplerDescriptor {
             label: Some("motion_blur_linear_sampler"),
             mag_filter: FilterMode::Linear,

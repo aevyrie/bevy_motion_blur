@@ -103,9 +103,8 @@ struct PreviousViewUniforms {
 @if(MULTISAMPLED)
 @group(0) @binding(4) var depth: texture_multisampled_2d<f32>;
 @if(!MULTISAMPLED)
-// Read through a sampler rather than with `textureLoad`, which WebGL2 does not support for depth
-// textures.
-@group(0) @binding(4) var depth: texture_depth_2d;
+// Not `texture_depth_2d`, which can't be read on WebGL2.
+@group(0) @binding(4) var depth: texture_2d<f32>;
 @group(0) @binding(5) var neighbor_max_velocity: texture_2d<f32>;
 // The largest velocity that reaches each tile across `neighbor_max_velocity`, from
 // `cross_scatter_fragment`.
@@ -132,7 +131,6 @@ struct PreviousViewUniforms {
 // The smoothed half resolution blur: see `SmoothedBlur`.
 @group(0) @binding(20) var smoothed_layer: texture_2d<f32>;
 @group(0) @binding(14) var linear_sampler: sampler;
-@group(0) @binding(13) var depth_sampler: sampler;
 @if(CAMERA_BLUR)
 @group(0) @binding(8) var<uniform> previous_view: PreviousViewUniforms;
 
@@ -194,8 +192,7 @@ fn pixel_motion(coords: vec2<i32>, screen_size: vec2<f32>) -> vec3<f32> {
         }
     }
     @if(!MULTISAMPLED) {
-        let depth_size = vec2<f32>(textureDimensions(depth));
-        ndc_depth = textureSampleLevel(depth, depth_sampler, (vec2<f32>(coords) + 0.5) / depth_size, 0);
+        ndc_depth = textureLoad(depth, coords, 0).x;
     }
     var motion_vector = textureLoad(motion_vectors, coords, sample_index).rg;
 
@@ -334,8 +331,7 @@ fn linear_depth_at(coords: vec2<i32>) -> f32 {
         }
     }
     @if(!MULTISAMPLED) {
-        let depth_size = vec2<f32>(textureDimensions(depth));
-        ndc_depth = textureSampleLevel(depth, depth_sampler, (vec2<f32>(coords) + 0.5) / depth_size, 0);
+        ndc_depth = textureLoad(depth, coords, 0).x;
     }
     return to_linear_depth(ndc_depth);
 }

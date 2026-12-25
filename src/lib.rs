@@ -669,7 +669,6 @@ pub fn motion_blur(
         (1, settings_binding.clone()),
         (4, depth_view),
         (6, view_binding.clone()),
-        (13, &motion_blur_pipeline.depth_sampler),
     ))
     .to_vec();
     if camera_blur {
