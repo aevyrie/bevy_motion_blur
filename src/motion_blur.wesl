@@ -1444,7 +1444,16 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         // at the same depth. Weighted up too, it would darken the blur of a bright object just
         // outside its silhouette, leaving a seam along the outline it has at the shutter's middle.
         let density = mix(1.0, min(extent / front_length, 4.0), saturate(front_length - 0.5));
-        let front = depth_in_front(center_depth, front_depth) * reaches(front_distance, front_length) * w_b * density;
+        let passes = reaches(front_distance, front_length) * w_b * density;
+        let in_front = depth_in_front(center_depth, front_depth);
+        // At the same depth, a sample is half in front and half behind. That is the surface the center
+        // is on, so its half in front belongs with the background layer. Something that moves samples
+        // its own surface along both directions, and as coverage, that would dilute what is really in
+        // front, seen along only one of them: a ball would fade outside its outline and not inside it,
+        // which shows the outline within its streak. A static center has no blur of its own.
+        let same_surface = min(in_front, 1.0 - in_front);
+        let front = (in_front - same_surface) * passes;
+        let beside = same_surface * passes * center_moving;
         // Behind, the sample shows through only where the center pixel's own path crosses it. On
         // something spinning, that path circles inside the object's outline, which never moves,
         // so what is behind it is never revealed: tested by direction and reach alone, the ground
@@ -1455,8 +1464,8 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         foreground_sum += front_color * front;
         foreground_weight += front;
         foreground_coverage += select(vec2(front, 0.0), vec2(0.0, front), along_center);
-        background_sum += sample_color * behind;
-        background_weight += behind;
+        background_sum += sample_color * behind + front_color * beside;
+        background_weight += behind + beside;
     }
 
     // Each direction estimates the coverage from its own half of the samples. An object only covers
