@@ -1,14 +1,16 @@
 {
   "M5 MacBook Air": {
     "old": {
-      "tracers": 1.74,
-      "test": 1.81,
-      "jet_track": 1.78
+      "tracers": 1.99,
+      "test": 2.0,
+      "jet_track": 2.01,
+      "wheel": 2.53
     },
     "new": {
-      "tracers": 0.61,
-      "test": 0.96,
-      "jet_track": 1.37
+      "tracers": 0.83,
+      "test": 1.52,
+      "jet_track": 1.75,
+      "wheel": 2.68
     }
   }
 }
