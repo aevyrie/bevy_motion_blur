@@ -63,15 +63,6 @@ mod gpu_timing;
 mod gpu_timing;
 pub mod pipeline; // TEMP-MB-TIMING
 
-/// TEMP-MB: `MB_QUARTER` blurs one pixel of every 4x4 block instead of 2x2, for measuring only.
-pub(crate) fn res_scale() -> u32 {
-    if std::env::var("MB_QUARTER").is_ok() {
-        4
-    } else {
-        2
-    }
-}
-
 /// The size, in pixels, of the square screen tiles that velocities are reduced to.
 ///
 /// Must match `TILE_SIZE` in `motion_blur.wesl`.
@@ -240,11 +231,15 @@ impl SyncComponent<RenderApp> for ReconstructionMotionBlur {
 }
 
 impl ExtractComponent<RenderApp> for ReconstructionMotionBlur {
-    type QueryData = &'static Self;
+    type QueryData = (&'static Self, &'static Camera);
     type QueryFilter = With<Camera>;
     type Out = MotionBlurUniform;
 
-    fn extract_component(item: QueryItem<Self::QueryData>) -> Option<Self::Out> {
+    fn extract_component((item, camera): QueryItem<Self::QueryData>) -> Option<Self::Out> {
+        // Free the textures of cameras that have no blur.
+        if !camera.is_active || item.samples == 0 || item.shutter_angle <= 0.0 {
+            return None;
+        }
         Some(MotionBlurUniform {
             shutter_angle: item.shutter_angle,
             samples: item.samples,
@@ -493,8 +488,8 @@ fn prepare_motion_blur_textures(
                         label,
                         pipeline::HALF_RESOLUTION_BLUR_FORMAT,
                         Extent3d {
-                            width: size.width.div_ceil(res_scale()),
-                            height: size.height.div_ceil(res_scale()),
+                            width: size.width.div_ceil(2),
+                            height: size.height.div_ceil(2),
                             depth_or_array_layers: 1,
                         },
                         TextureUsages::RENDER_ATTACHMENT,
@@ -514,8 +509,8 @@ fn prepare_motion_blur_textures(
                         },
                         if half {
                             Extent3d {
-                                width: size.width.div_ceil(res_scale()),
-                                height: size.height.div_ceil(res_scale()),
+                                width: size.width.div_ceil(2),
+                                height: size.height.div_ceil(2),
                                 depth_or_array_layers: 1,
                             }
                         } else {
@@ -926,7 +921,7 @@ pub fn motion_blur(
             (2, &textures.tile_max.default_view),
             (3, post_process.source),
             (5, &textures.neighbor_max.default_view),
-            (6, view_binding),
+            (6, view_binding.clone()),
             (7, &textures.prepared.default_view),
             (9, &blue_noise_view),
             (19, &textures.cross_neighbor_max.default_view),
@@ -970,6 +965,7 @@ pub fn motion_blur(
                 (1, settings_binding.clone()),
                 (3, post_process.source),
                 (5, &textures.neighbor_max.default_view),
+                (6, view_binding.clone()),
                 (7, &textures.prepared.default_view),
                 (12, &gather_output.default_view),
                 (14, &motion_blur_pipeline.linear_sampler),
@@ -988,7 +984,11 @@ pub fn motion_blur(
         });
         let pass_span = diagnostics.pass_span(&mut render_pass, "motion_blur_smooth");
         render_pass.set_render_pipeline(half_smooth_pipeline);
-        render_pass.set_bind_group(0, &bind_group, &[settings_index.index()]);
+        render_pass.set_bind_group(
+            0,
+            &bind_group,
+            &[settings_index.index(), view_uniform_offset.offset],
+        );
         render_pass.draw(0..3, 0..1);
         pass_span.end(&mut render_pass);
     }
@@ -1001,6 +1001,7 @@ pub fn motion_blur(
             &BindGroupEntries::with_indices((
                 (3, post_process.source),
                 (5, &textures.neighbor_max.default_view),
+                (6, view_binding.clone()),
                 (7, &textures.prepared.default_view),
                 (12, &blurred.default_view),
                 (20, &layer.default_view),
@@ -1017,7 +1018,7 @@ pub fn motion_blur(
         });
         let pass_span = diagnostics.pass_span(&mut render_pass, "motion_blur_upsample");
         render_pass.set_render_pipeline(upsample_pipeline);
-        render_pass.set_bind_group(0, &bind_group, &[]);
+        render_pass.set_bind_group(0, &bind_group, &[view_uniform_offset.offset]);
         render_pass.draw(0..3, 0..1);
         pass_span.end(&mut render_pass);
     } else if let (Some(gather_output), Some(smooth_pipeline)) =
@@ -1030,6 +1031,7 @@ pub fn motion_blur(
                 (1, settings_binding.clone()),
                 (3, post_process.source),
                 (5, &textures.neighbor_max.default_view),
+                (6, view_binding.clone()),
                 (7, &textures.prepared.default_view),
                 (12, &gather_output.default_view),
                 (14, &motion_blur_pipeline.linear_sampler),
@@ -1045,7 +1047,11 @@ pub fn motion_blur(
         });
         let pass_span = diagnostics.pass_span(&mut render_pass, "motion_blur_smooth");
         render_pass.set_render_pipeline(smooth_pipeline);
-        render_pass.set_bind_group(0, &bind_group, &[settings_index.index()]);
+        render_pass.set_bind_group(
+            0,
+            &bind_group,
+            &[settings_index.index(), view_uniform_offset.offset],
+        );
         render_pass.draw(0..3, 0..1);
         pass_span.end(&mut render_pass);
     }

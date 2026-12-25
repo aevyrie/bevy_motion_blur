@@ -218,6 +218,7 @@ impl MotionBlurPipeline {
                         (1, uniform_buffer::<MotionBlurUniform>(true)),
                         (3, texture_2d(float)),
                         (5, texture_2d(float)),
+                        (6, uniform_buffer::<ViewUniform>(true)),
                         (7, texture_2d(float)),
                         (
                             12,
@@ -234,6 +235,7 @@ impl MotionBlurPipeline {
                     (
                         (3, texture_2d(float)),
                         (5, texture_2d(float)),
+                        (6, uniform_buffer::<ViewUniform>(true)),
                         (7, texture_2d(float)),
                         (
                             12,
@@ -282,10 +284,15 @@ pub(crate) fn init_motion_blur_pipeline(
         Some(path) => asset_server.load(path.clone()),
         None => load_embedded_asset!(asset_server.as_ref(), "motion_blur.wesl"),
     };
-    let compute_prepare = render_adapter
-        .get_downlevel_capabilities()
-        .flags
-        .contains(DownlevelFlags::COMPUTE_SHADERS)
+    // The limits too: WebGL2 limits on a native GPU leave its adapter with compute shaders.
+    let limits = render_device.limits();
+    let compute_prepare = limits.max_storage_textures_per_shader_stage >= 4
+        && limits.max_compute_workgroup_size_x >= 16
+        && limits.max_compute_invocations_per_workgroup >= 256
+        && render_adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(DownlevelFlags::COMPUTE_SHADERS)
         && [PREPARED_FORMAT, TILE_VELOCITY_FORMAT]
             .iter()
             .all(|format| {
@@ -421,17 +428,6 @@ impl SpecializedRenderPipeline for MotionBlurPipeline {
         if key.curved {
             shader_defs.push("CURVED_MOTION".into());
         }
-        if std::env::var("MB_FORCE_WEBGL2").is_ok() {
-            shader_defs.push("WEBGL2".into()); // TEMP-MB: exercise the WebGL2 fallback natively
-        }
-        if super::res_scale() == 4 // TEMP-MB
-            && matches!(key.pass, MotionBlurPass::HalfResolutionGather | MotionBlurPass::HalfResolutionSmooth | MotionBlurPass::Upsample)
-        {
-            shader_defs.push("QUARTER_RESOLUTION".into());
-        }
-        if std::env::var("MB_DEBUG_VELOCITY").is_ok() {
-            shader_defs.push("DEBUG_VELOCITY".into()); // TEMP-MB
-        }
 
         let fragment = |entry_point: &'static str, format: TextureFormat| FragmentState {
             shader: self.shader.clone(),
@@ -536,7 +532,7 @@ impl SpecializedRenderPipeline for MotionBlurPipeline {
             MotionBlurPass::Upsample => fullscreen(
                 "motion_blur_upsample_pipeline",
                 &self.upsample_layout,
-                "upscale",
+                "upsample",
                 key.target_format,
             ),
             MotionBlurPass::Smooth => fullscreen(
@@ -614,6 +610,8 @@ pub(crate) fn prepare_motion_blur_pipelines(
                                 | MotionBlurPass::CrossScatter
                                 | MotionBlurPass::Gather
                                 | MotionBlurPass::HalfResolutionGather
+                                | MotionBlurPass::HalfResolutionSmooth
+                                | MotionBlurPass::Smooth
                         ),
                 },
             )
