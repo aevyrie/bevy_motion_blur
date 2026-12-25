@@ -1246,6 +1246,20 @@ fn gather_alpha(alpha: f32, coverage: f32) -> f32 {
     return alpha;
 }
 
+/// The integral of `1 / max(|x|, width)^2` from 0 to `x`.
+fn nearness_integral(x: f32, width: f32) -> f32 {
+    let d = abs(x);
+    return sign(x) * select(2.0 / width - 1.0 / max(d, width), d / (width * width), d < width);
+}
+
+/// How near to the pixel something at `distance` is, as the inverse square of the distance. It moves
+/// by `radius` to both sides meanwhile, so this is the mean over that. By its distance alone, something
+/// static would count for more than what passes right over the pixel. A sample stands for all that
+/// is within `width` of it, so nothing is nearer than that.
+fn mean_nearness(distance: f32, radius: f32, width: f32) -> f32 {
+    return (nearness_integral(distance + radius, width) - nearness_integral(distance - radius, width)) / (2.0 * radius);
+}
+
 @fragment
 fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let screen_size = vec2<i32>(textureDimensions(screen_texture));
@@ -1366,6 +1380,16 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     // blur outside it, where the center is background and does not count toward coverage.
     var background_sum = center_color.rgb * 1e-3;
     var background_weight = 1e-3;
+    // What the center hides is seen nowhere, only what is beside it. Averaging that all along the
+    // blur, however far away, puts things there that are nowhere near this pixel: the sky from past
+    // the edge of the wall that a ball flies by, which shows the outline of the ball inside its
+    // streak. Weighted by the inverse square of the distance instead, the samples beyond an edge at
+    // distance `d` add up to `1 / d`, so between the edges on both sides, this interpolates
+    // linearly from one to the other. It only decides the color. How much shows through is still
+    // counted from all samples alike.
+    var hidden_sum = vec3(0.0);
+    var hidden_nearness = 0.0;
+    var hidden_weight = 0.0;
     let center_depth = center.z;
 
     for (var i = 0u; i < sample_count; i++) {
@@ -1464,9 +1488,23 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         foreground_sum += front_color * front;
         foreground_weight += front;
         foreground_coverage += select(vec2(front, 0.0), vec2(0.0, front), along_center);
-        background_sum += sample_color * behind + front_color * beside;
-        background_weight += behind + beside;
+        // At the same depth, `background` is one half, for samples on the center's own surface. Those
+        // hide nothing, so only what is above that is behind it. And the center only uncovers what
+        // it moves relative to: the far side of a tumbling cube is behind its near side, but moves
+        // along with it, and as its background, it would make the cube solid. Squared, because the
+        // sides of something that spins do move a little relative to each other.
+        let relative = v_s - v_c;
+        let uncovered = saturate(dot(relative, relative) / (v_c_length * v_c_length));
+        let hidden = behind * saturate(2.0 - 1.0 / max(background, 0.5)) * uncovered;
+        let nearness = hidden * mean_nearness(sample_distance, v_s_length, max(extent / strata, 1.0));
+        hidden_sum += sample_color * nearness;
+        hidden_nearness += nearness;
+        hidden_weight += hidden;
+        background_sum += sample_color * (behind - hidden) + front_color * beside;
+        background_weight += behind - hidden + beside;
     }
+    background_sum += hidden_sum * (hidden_weight / max(hidden_nearness, 1e-12));
+    background_weight += hidden_weight;
 
     // Each direction estimates the coverage from its own half of the samples. An object only covers
     // the pixel along the line it moves on, so the other direction misses it: averaging over all the
