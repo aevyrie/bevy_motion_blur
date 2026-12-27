@@ -1117,7 +1117,7 @@ fn scatter_fragment(in: ScatterOutput) -> @location(0) vec4<f32> {
 }
 
 /// Keeps the largest velocity that samples along the dominant one would miss, because its blur
-/// strays from that line. Static pixels use it as their second sampling direction.
+/// strays from that line. Pixels that are static or move along that line sample along it too.
 @fragment
 fn cross_scatter_fragment(in: ScatterOutput) -> @location(0) vec4<f32> {
     let velocity = scattered_velocity(in);
@@ -1153,8 +1153,10 @@ fn shrink(@builtin(position) position: vec4<f32>) -> SmallCopies {
 // -------------------------------------------------------------------------------------------------
 // The reconstruction filter. For each pixel, it samples along two directions: that of the dominant
 // velocity, which finds things that blur over the pixel, and the pixel's own, which finds what its
-// blur uncovers. Samples in front whose path passes over the pixel form a foreground layer. The
-// rest form a background layer, and the two are mixed by how much the foreground covers.
+// blur uncovers. Where those are the same, the first is that of something that crosses them
+// instead, if there is any. Samples in front whose path passes over the pixel form a foreground
+// layer. The rest form a background layer, and the two are mixed by how much the foreground
+// covers.
 //
 // Based on:
 // - Guertin, McGuire and Nowrouzezahrai, "A Fast and Stable Feature-Aware Motion Blur Filter" (HPG
@@ -1174,6 +1176,9 @@ const MAX_MISS: f32 = 2.0 * HIT_MISS;
 /// The most that a sample counts for passing over the pixel faster than the samples are spread.
 /// More would let a single sample stand out as noise.
 const MAX_DENSITY: f32 = 4.0;
+/// The sine of the smallest angle at which something crosses the dominant velocity. A fast
+/// background that turns a little counts as crossing itself otherwise (see `CROSS_MIN_OFFSET`).
+const MIN_CROSSING: f32 = 0.1;
 /// A tile moves uniformly when its slowest pixel moves at least this fraction of the dominant
 /// speed, and its fastest pixel in nearly the same direction.
 const UNIFORM_SPEED_RATIO: f32 = 0.9;
@@ -1419,8 +1424,8 @@ fn gathered(color: vec4<f32>, smoothing_data: f32) -> vec4<f32> {
     return color;
 }
 
-/// A second direction to sample along, and how far.
-struct CenterSampling {
+/// A direction to sample along, and how far.
+struct Sampling {
     direction: vec2<f32>,
     extent: f32,
     curvature: f32,
@@ -1433,7 +1438,7 @@ fn center_sampling(
     center_moving: f32,
     neighborhood: vec3<f32>,
     across: vec3<f32>,
-) -> CenterSampling {
+) -> Sampling {
     let v_max_length = length(neighborhood.xy);
     let across_length = length(across.xy);
     let has_across = across_length >= MIN_BLUR_RADIUS;
@@ -1453,13 +1458,52 @@ fn center_sampling(
         curvature = select(curvature, center.w, center_moving > 0.5);
     }
 
-    var sampling: CenterSampling;
+    var sampling: Sampling;
     sampling.direction = normalize(mix(direction, center.xy / center_length, center_moving));
     sampling.curvature = curvature;
     // A moving pixel's samples cover its own blur: spread over a much faster neighbor's, few would
     // land within its reach.
     sampling.extent = mix(nearby_length, min(center_length, v_max_length), center_moving);
     return sampling;
+}
+
+/// Whether `across` crosses `v_max` at more than `MIN_CROSSING`. Most of a moving background has
+/// nothing crossing it, so this comes before anything else is worked out for `samples_across`.
+fn crosses(v_max: vec2<f32>, across: vec2<f32>) -> bool {
+    let area = cross_2d(v_max, across);
+    return area * area
+        > MIN_CROSSING * MIN_CROSSING * dot(v_max, v_max) * dot(across, across);
+}
+
+/// How much both directions sample alike (see `gather`).
+fn same_sampling(dominant: Sampling, own: Sampling) -> f32 {
+    return smoothstep(0.95, 1.0, abs(dot(dominant.direction, own.direction)))
+        * smoothstep(0.5, 1.0, own.extent / dominant.extent);
+}
+
+/// Whether to sample along `across`, the largest velocity nearby that crosses the dominant one,
+/// instead of along the dominant one.
+///
+/// Where a fast background shows, its velocity is both the dominant one and the pixel's own.
+/// Sampling along it twice would miss the blur of anything slower that moves another way, which
+/// would end at its silhouette as if it stood still. The pixel's own path is the one to keep: its
+/// curvature is exact, while the dominant one's is that of a whole tile.
+///
+/// `noise` dithers between the two, so that there is no seam where this changes.
+fn samples_across(
+    dominant: Sampling,
+    own: Sampling,
+    across: vec3<f32>,
+    center_moving: f32,
+    noise: f32,
+) -> bool {
+    let across_length = length(across.xy);
+    if across_length < MIN_BLUR_RADIUS {
+        return false;
+    }
+    let angle = abs(cross_2d(own.direction, across.xy)) / across_length;
+    let crossing = smoothstep(MIN_CROSSING, 3.0 * MIN_CROSSING, angle);
+    return noise < same_sampling(dominant, own) * center_moving * crossing;
 }
 
 @fragment
@@ -1477,7 +1521,8 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
     // Below full resolution, index the noise by the blurred pixel: skipping texels would lose how
     // evenly it is spread.
-    let tile = jittered_tile(p, tile_noise(floor(position.xy)));
+    let tile_jitter = tile_noise(floor(position.xy));
+    let tile = jittered_tile(p, tile_jitter);
     let neighborhood = tile_velocity_at(textureLoad(neighbor_max_velocity, tile, 0), tile, p);
     let v_max = neighborhood.xy;
     let v_max_length = length(v_max);
@@ -1492,7 +1537,8 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     // The blur radius whose samples are a stratum apart.
     let smoothing_speed = max(0.25 * smoothing.stratum * f32(sample_count), 1e-6);
 
-    if uniform_motion_along(p, v_max, v_max_length) {
+    let across_tile = textureLoad(cross_neighbor_max_velocity, tile, 0);
+    if !crosses(v_max, across_tile.xy) && uniform_motion_along(p, v_max, v_max_length) {
         @if(QUARTER_RESOLUTION) {
             // See `background_color` below. A slow camera moves the whole screen like this.
             let detail = static_weight(v_max);
@@ -1507,6 +1553,15 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
     let center_length = max(length(center.xy), MIN_BLUR_RADIUS);
     let center_moving = saturate((center_length - MIN_BLUR_RADIUS) / CENTER_DIRECTION_THRESHOLD);
+    let across = tile_velocity_at(across_tile, tile, p);
+    let own = center_sampling(center, center_moving, neighborhood, across);
+    var dominant = Sampling(v_max / v_max_length, v_max_length, neighborhood.z);
+    let sample_across = samples_across(dominant, own, across, center_moving, tile_jitter);
+    if sample_across {
+        let across_length = length(across.xy);
+        dominant = Sampling(across.xy / across_length, across_length, across.z);
+    }
+
     let center_static = center_moving < 0.5;
     // Noise shows most where blur fades out over a static background, so take twice the samples
     // there. The smoothing still spans the intervals of the usual count.
@@ -1520,9 +1575,6 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let strata = 0.5 * f32(sample_count);
     let offsets = vec2(noise, fract(noise + 0.5));
 
-    let dominant_direction = v_max / v_max_length;
-    let across = tile_velocity_at(textureLoad(cross_neighbor_max_velocity, tile, 0), tile, p);
-    let own = center_sampling(center, center_moving, neighborhood, across);
     let center_path = sample_path(center);
 
     // The foreground layer is the samples in front whose blur passes over the pixel, and covers it
@@ -1550,9 +1602,9 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         // Alternate between the dominant direction and the center's.
         let along_center = (i & 1u) == 1u;
         let t = mix(-1.0, 1.0, (f32(i / 2u) + select(offsets.x, offsets.y, along_center)) / strata);
-        let direction = select(dominant_direction, own.direction, along_center);
-        let extent = select(v_max_length, own.extent, along_center);
-        let curvature = select(neighborhood.z, own.curvature, along_center);
+        let direction = select(dominant.direction, own.direction, along_center);
+        let extent = select(dominant.extent, own.extent, along_center);
+        let curvature = select(dominant.curvature, own.curvature, along_center);
         let sample_distance = abs(t) * extent;
         let offset = along_path(direction, t * extent, curvature);
         let sample_coords = source_pixel(p + vec2<i32>(round(offset)));
@@ -1583,7 +1635,10 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         let in_front = depth_in_front(center.z, passing.data.z);
         let half_in_front = min(in_front, 1.0 - in_front);
         let front = (in_front - half_in_front) * passes;
-        let beside = half_in_front * passes * center_moving;
+        // Off the center's own path, the sample was moved sideways onto it, right to the center,
+        // whose sharp color would show through the blur.
+        let on_own_surface = along_center || !sample_across;
+        let beside = select(0.0, half_in_front * passes * center_moving, on_own_surface);
 
         // A sample behind shows through only where the center's own path crosses it: something
         // spinning does not uncover what is behind it.
@@ -1619,8 +1674,7 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     // Something is only found along the direction that it moves in, so take the larger coverage:
     // averaging would halve it outside silhouettes. Where both directions sample alike, average
     // them instead, for less noise.
-    let same_samples = smoothstep(0.95, 1.0, abs(dot(dominant_direction, own.direction)))
-        * smoothstep(0.5, 1.0, own.extent / v_max_length);
+    let same_samples = same_sampling(dominant, own);
     let coverage = min(mix(
         max(foreground_coverage.x, foreground_coverage.y),
         0.5 * (foreground_coverage.x + foreground_coverage.y),
