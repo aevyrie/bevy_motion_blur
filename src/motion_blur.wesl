@@ -69,8 +69,8 @@ struct PreviousViewUniforms {
 @group(0) @binding(19) var cross_neighbor_max_velocity: texture_2d<f32>;
 
 @group(0) @binding(3) var scene_texture: texture_2d<f32>;
-/// What the pass before wrote: in the smoothing pass, the gathered blur, with coverage in alpha
-/// below full resolution. In the upsample pass, `SmoothedBlur::blurred`.
+/// What the pass before wrote: in the smoothing pass, the gathered blur (see `gathered` for its
+/// alpha). In the upsample pass, `SmoothedBlur::blurred`.
 @group(0) @binding(12) var blur_texture: texture_2d<f32>;
 /// See `SmoothedBlur`.
 @group(0) @binding(20) var smoothed_layer: texture_2d<f32>;
@@ -1389,13 +1389,32 @@ fn mean_nearness(distance: f32, radius: f32, width: f32) -> f32 {
     return (ahead - behind) / (2.0 * radius);
 }
 
-/// The output of the pass. Below full resolution, alpha carries how much of the pixel is covered by
-/// something in front blurred over it, from which the smoothing separates that from a static
-/// pixel's own color. That leaves no room for the color's own alpha, so cameras with a
+/// How far the smoothing can spread the blur of a moving pixel, as a fraction of its window, given
+/// the `speed` of what is blurred over it, relative to the speed that the window is for.
+///
+/// Something slow in front of a fast background has a short blur, but the pixels that it blurs over
+/// belong to the background. Smoothed as far as the background's blur, it would grow, which shows
+/// when it is bright: even a trace of it can outshine everything else. So this goes by its share of
+/// the light, not of the area. Where that is small, limiting the smoothing would only leave noise.
+fn foreground_reach(
+    speed: f32,
+    coverage: f32,
+    foreground_color: vec3<f32>,
+    color: vec3<f32>,
+) -> f32 {
+    let luma = vec3(0.2126, 0.7152, 0.0722);
+    let light = saturate(coverage * dot(foreground_color, luma) / max(dot(color, luma), 1e-6));
+    return mix(1.0, saturate(speed), light);
+}
+
+/// The output of the pass. Below full resolution, alpha tells the smoothing about what is blurred
+/// over the pixel. On a static pixel, it is how much of the pixel that covers, which separates it
+/// from the pixel's own color. On a moving one, it is how far that can be smoothed (see
+/// `foreground_reach`). That leaves no room for the color's own alpha, so cameras with a
 /// transparent clear color use full resolution.
-fn gathered(color: vec4<f32>, coverage: f32) -> vec4<f32> {
+fn gathered(color: vec4<f32>, smoothing_data: f32) -> vec4<f32> {
     @if(HALF_RESOLUTION || QUARTER_RESOLUTION) {
-        return vec4(color.rgb, coverage);
+        return vec4(color.rgb, smoothing_data);
     }
     return color;
 }
@@ -1470,6 +1489,8 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let center = source_prepared(p);
     let smoothing = smoothing_path(center, v_max, v_max_length, neighborhood.z, f32(sample_count));
     let noise = sample_noise(floor(position.xy), smoothing.direction);
+    // The blur radius whose samples are a stratum apart.
+    let smoothing_speed = max(0.25 * smoothing.stratum * f32(sample_count), 1e-6);
 
     if uniform_motion_along(p, v_max, v_max_length) {
         @if(QUARTER_RESOLUTION) {
@@ -1509,6 +1530,8 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     // separately: normalizing both together makes silhouettes jump.
     var foreground_sum = vec4(0.0);
     var foreground_weight = 0.0;
+    // Along the smoothing path.
+    var foreground_speed = 0.0;
     // Along the dominant direction (x) and the center's (y).
     var foreground_coverage = vec2(0.0);
     // The center only fills in when no sample reaches the pixel. As a full sample, it would make a
@@ -1582,6 +1605,7 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
         foreground_sum += passing_color * front;
         foreground_weight += front;
+        foreground_speed += front * abs(dot(passing.data.xy, smoothing.direction));
         foreground_coverage += select(vec2(front, 0.0), vec2(0.0, front), along_center);
         hidden_sum += sample_color * nearness;
         hidden_nearness += nearness;
@@ -1610,7 +1634,12 @@ fn gather(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         background_color = mix(background_color, center_color, static_weight(center.xy));
     }
     let color = mix(background_color, foreground_color, coverage);
-    return gathered(color, coverage);
+    @if(HALF_RESOLUTION || QUARTER_RESOLUTION) {
+        let speed = foreground_speed / max(foreground_weight, 1e-6) / smoothing_speed;
+        let reach = foreground_reach(speed, coverage, foreground_color.rgb, color.rgb);
+        return gathered(color, mix(reach, coverage, static_weight(center.xy)));
+    }
+    return color;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1764,6 +1793,9 @@ struct SmoothedBlur {
 /// in alpha.
 struct Tap {
     blurred: vec3<f32>,
+    /// If the surface moves, how far what is blurred over it can be smoothed (see
+    /// `foreground_reach`).
+    foreground_reach: f32,
     velocity: vec2<f32>,
     depth: f32,
     layer: vec4<f32>,
@@ -1773,6 +1805,32 @@ struct Tap {
 /// What is blurred over a static pixel, from the gather's output there.
 fn layer_from_blur(gathered: vec4<f32>, sharp: vec3<f32>) -> vec4<f32> {
     return vec4(max(gathered.rgb - (1.0 - gathered.a) * sharp, vec3(0.0)), gathered.a);
+}
+
+/// The smallest alpha of the four blurred pixels around `q`. Where only some of them have something
+/// slow and bright in front, their interpolated color is still mostly its light, while their
+/// interpolated reach would let that spread.
+fn smallest_reach(q: vec2<i32>, blur_size: vec2<i32>) -> f32 {
+    // Not `textureGather`, which WebGL2 does not have.
+    let a = q / RES_SCALE;
+    let b = min(a + 1, blur_size - 1);
+    return min(
+        min(textureLoad(blur_texture, a, 0).a, textureLoad(blur_texture, b, 0).a),
+        min(
+            textureLoad(blur_texture, vec2(a.x, b.y), 0).a,
+            textureLoad(blur_texture, vec2(b.x, a.y), 0).a,
+        ),
+    );
+}
+
+/// How much to count a tap `distance` pixels away, given how far what is blurred over it can be
+/// smoothed. Its surface's own speed says nothing about that (see `foreground_reach`). Not for taps
+/// in front of the center: those are on what is blurred over the center, so their speed is its own.
+fn foreground_tap_weight(tap: Tap, center_depth: f32, stratum: f32, distance: f32) -> f32 {
+    // Half a stratum to each side, like the window.
+    let reach = tap.foreground_reach * 0.5 * stratum + MIN_REACH;
+    let behind = (1.0 - tap.static_weight) * not_in_front(center_depth, tap.depth);
+    return mix(1.0, saturate(reach - distance), behind);
 }
 
 /// With `whole_texel`, reads the nearest blurred pixel instead of interpolating. A static center
@@ -1787,6 +1845,7 @@ fn read_tap(position: vec2<i32>, whole_texel: bool, blur_size: vec2<i32>) -> Tap
     let gathered = textureSampleLevel(blur_texture, linear_sampler, uv, 0.0);
     var tap: Tap;
     tap.blurred = gathered.rgb;
+    tap.foreground_reach = smallest_reach(q, blur_size);
     tap.velocity = surface.xy;
     tap.depth = surface.z;
     tap.layer = layer_from_blur(gathered, source_color(q).rgb);
@@ -1841,10 +1900,12 @@ fn smooth_low(@builtin(position) position: vec4<f32>) -> SmoothedBlur {
             let minus = read_tap(p + offsets.zw, center_static >= 0.5, blur_size);
             let plus_reach = smoothing_reach(plus.velocity, path.direction, reach_per_radius);
             let plus_weight = window
-                * smoothing_weight(center_reach, plus_reach, center.z, plus.depth, distance);
+                * smoothing_weight(center_reach, plus_reach, center.z, plus.depth, distance)
+                * foreground_tap_weight(plus, center.z, path.stratum, distance);
             let minus_reach = smoothing_reach(minus.velocity, path.direction, reach_per_radius);
             let minus_weight = window
-                * smoothing_weight(center_reach, minus_reach, center.z, minus.depth, distance);
+                * smoothing_weight(center_reach, minus_reach, center.z, minus.depth, distance)
+                * foreground_tap_weight(minus, center.z, path.stratum, distance);
             blurred += plus.blurred * plus_weight + minus.blurred * minus_weight;
             blurred_weight += plus_weight + minus_weight;
             // A pair counts only as much as its weaker tap, so that the window stays centered at a
