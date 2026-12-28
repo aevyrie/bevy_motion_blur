@@ -147,6 +147,8 @@ SPIN_CROP = (0, 0, 2560, 1440)  # the whole frame
 # Each configuration is timed this many times; the lowest median is kept.
 TIMING_ROUNDS = 2
 TEXT_MACHINE = 'M5 MacBook Air'  # whose timings the page's text quotes
+# Seconds of rest before each timing: a laptop without a fan slows down by up to 50% as it heats up.
+TIMING_REST = 20
 # Results per machine, kept in the repository so the page can show machines other than this one.
 # The timing stage writes this machine's entry.
 TIMING_RESULTS = HERE / 'timing.json'
@@ -819,6 +821,7 @@ def time_config(rd, cfg, scene, force, name=''):
     if not force and stamp_ok(rd, key):
         return
     shutil.rmtree(rd, ignore_errors=True)
+    time.sleep(TIMING_REST)
     run_eval(rd, env)
     for f in rd.glob('screenshot-*'):
         f.unlink()
@@ -1373,7 +1376,8 @@ def stage_html(force):
                 for v in vals) + (f'<td>{vals[0] / vals[1]:.1f}&times;</td>' if vals[0] and vals[1] else '<td>&ndash;</td>') + '</tr>')
             tgroups.append((f'{title.split(", ")[0]}, {short}', vals))
     # Per configuration, its GPU milliseconds and score, the medians over the scenes.
-    by_scene = json.loads((HERE / 'cost_accuracy.json').read_text())['scenes'].values()
+    cost_accuracy = json.loads((HERE / 'cost_accuracy.json').read_text())
+    by_scene, pan = cost_accuracy['scenes'].values(), cost_accuracy['pan']
     cost = {c: [statistics.median(s[c][i] for s in by_scene) for i in (0, 1)] for c in next(iter(by_scene))}
     # The text quotes the speedups of the machine it names.
     speedup = {sc: results[TEXT_MACHINE]['old'][sc] / results[TEXT_MACHINE]['new'][sc] for sc, _ in TIMING}
@@ -1467,7 +1471,7 @@ def stage_html(force):
 {plot_figure('cost_median', 'Score against GPU time for the old filter at 1 to 8 samples, and the new one at quarter, half and full resolution.', 'Accuracy against GPU time, median of four scenes.')}
 <p>The new filter can blur at quarter, half or full resolution (<code>resolution</code>). At quarter resolution without velocity history it takes as long as the old filter with 2 samples and scores {cost['quarter, no history'][1]:.0f}% to its {cost['old 2'][1]:.0f}%, but the edges of moving objects are visibly rougher, and without the history fast-spinning objects smear past their rims. Half resolution, the default, scores {cost['half'][1]:.0f}%; full resolution costs more for no better a score.</p>
 {plot_figure('cost_scenes', 'The same, for each of the four scenes.', 'The same four scenes separately.')}
-<p>A fast camera pan is where the old filter does best, since everything moves together and nothing blurs over a still background. Given enough samples it gets as close as the new one, at 3.5&times; the time.</p>
+<p>A fast camera pan is where the old filter does best, since everything moves together and nothing blurs over a still background. Given enough samples it gets as close as the new one, at {pan['old 32'][0] / pan['half'][0]:.1f}&times; the time.</p>
 {plot_figure('cost_pan', 'Score against GPU time during a fast camera pan, with the old filter at up to 32 samples.', 'Accuracy against GPU time in a fast camera pan.')}
 {plot_figure('defaults', 'Score of both filters at their defaults in 11 scenes.', 'Both filters at default settings in 11 scenes. Below 0% is further from the ground truth than no blur.')}
 <h3>At the same sample count</h3>
