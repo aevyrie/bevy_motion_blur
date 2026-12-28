@@ -98,11 +98,13 @@ const TILE_SIZE: u32 = 16;
 /// This kind of implementation has some limitations:
 /// - Only what is visible in the current frame can be revealed behind a moving object. Background
 ///   that is hidden by the object is approximated with nearby background.
-/// - Motion is assumed to be linear during the exposure.
-/// - Transparent objects do not write to depth or motion vectors, so they cannot be blurred.
-/// - The blur radius is limited to 5% of the screen width.
-/// - The result is noisy at low sample counts. The noise is designed to be resolved by temporal
-///   anti-aliasing.
+/// - Without [`ReconstructionMotionBlur::velocity_history`], motion is assumed to be linear during
+///   the exposure.
+/// - Transparent objects do not write to depth or motion vectors, so they are blurred with the
+///   motion of whatever is behind them, not their own.
+/// - The blur radius is limited to [`ReconstructionMotionBlur::max_blur`].
+/// - The result is noisy at low sample counts. Motion blur runs after temporal anti-aliasing, which
+///   does not reduce this noise.
 ///
 /// # Usage
 ///
@@ -145,26 +147,25 @@ pub struct ReconstructionMotionBlur {
     ///     Note that this will result in artifacts where the motion of objects will stretch further
     ///     than they moved between frames; users may find this distracting.
     pub shutter_angle: f32,
-    /// The quality of motion blur, corresponding to the maximum number of per-pixel samples taken
-    /// in each direction during blur.
+    /// The quality of motion blur. Moving pixels take at most twice this many samples, split evenly
+    /// between two directions: that of the fastest motion nearby, and that of the pixel itself.
+    /// Static pixels next to something moving, where noise shows most, take up to four times this
+    /// many.
     ///
-    /// Up to `samples * 2` samples are taken per pixel, along with the pixel itself, and twice that
-    /// for static pixels next to something moving, where noise shows most. Shorter blurs use fewer
-    /// samples. Higher values reduce noise.
+    /// Higher values reduce the noise in long blurs, and cost more. Short blurs take fewer samples,
+    /// so high values change nothing for them.
+    ///
     /// Setting this to `0` disables motion blur.
     pub samples: u32,
-    /// How much of the blur caused by the camera turning to keep, from `0.0` to `1.0`.
+    /// How much of the blur caused by the camera turning to keep. Clamped between `0.0` and `1.0`.
     ///
-    /// At `1.0` (the default), all motion is blurred the same way, like a real camera. Lower values
-    /// reduce the blur when the camera turns, which is the motion players most often find
-    /// distracting or uncomfortable, while moving through the world and moving objects still blur.
-    /// With this and [`camera_translation_blur`](Self::camera_translation_blur) at `0.0`, the
-    /// static world stays sharp while the camera moves, and objects blur only by their own motion.
-    /// An object never blurs more than it moves on screen, so one that the camera follows stays
-    /// sharp.
+    /// At `1.0`, all motion is blurred the same way, like a real camera. Lower values reduce the
+    /// blur that players most often find distracting or uncomfortable. With this and
+    /// [`camera_translation_blur`](Self::camera_translation_blur) at `0.0`, only the motion of
+    /// objects themselves is blurred, and never by more than they move on screen, so an object that
+    /// the camera follows stays sharp.
     ///
-    /// Values other than `1.0` here or in `camera_translation_blur` cost a little extra work per
-    /// pixel to separate the camera's motion from objects' motion.
+    /// Values other than `1.0` in either cost a little extra work per pixel.
     pub camera_rotation_blur: f32,
     /// How much of the blur caused by the camera moving to keep, from `0.0` to `1.0`.
     ///
@@ -173,10 +174,10 @@ pub struct ReconstructionMotionBlur {
     /// The resolution of the blur. Lower ones are cheaper, which matters most when the whole screen
     /// moves.
     pub resolution: MotionBlurResolution,
-    /// The longest blur, on each side of a pixel, as a fraction of the screen's width.
+    /// The longest blur, on each side of a pixel, as a fraction of the viewport's width.
     ///
-    /// Motion that would blur further than this is shortened to this length, keeping its
-    /// direction. The default of `0.05` is similar to other engines. Larger values let very fast
+    /// Motion that would blur farther than this is shortened to this length, keeping its
+    /// direction. The default of `0.05` is 96 pixels at 1080p. Larger values let very fast
     /// objects leave longer streaks, but those streaks get noisier, because the same number of
     /// samples are spread over more pixels.
     pub max_blur: f32,
@@ -184,24 +185,12 @@ pub struct ReconstructionMotionBlur {
     ///
     /// A motion vector is the chord from where a point was a frame ago to where it is now, so
     /// blurring along it is right for things moving in straight lines, but not for things turning
-    /// fast: the streak of a spinning propeller leans outward ahead of it, and the rim of a
-    /// spinning wheel smears outward across whatever is behind it.
+    /// fast: the blur of a spinning wheel streaks across it rather than around it. With this on,
+    /// blur follows the circle through where each point was in the last frames. Where that is
+    /// unknown, for example as a point enters the screen, or where motion changed too abruptly, as
+    /// in a bounce, the blur is straight.
     ///
-    /// With this on, each pixel's motion and depth are kept for the next two frames. From where a
-    /// point is now and where it was in each of the last two frames, its blur follows the circle
-    /// through those three positions in 3D, seen from the camera: a circle when the object turns
-    /// face-on to the camera, an ellipse when it is seen at an angle, as most wheels are. Where
-    /// the history is missing or doesn't fit a circle, for example in the first frames after a
-    /// point comes into view, the blur follows an arc through its positions on screen, or a
-    /// straight line. The blur is centered on the rendered instant, and the rim of a spinning
-    /// wheel stays round.
-    ///
-    /// On by default: anything with wheels turns by tens of degrees a frame, and without it a
-    /// spinning wheel's blur streaks across it rather than around it. The history is kept at a
-    /// quarter of the pixels, in two textures, 15 MB at 2560x1440, written and read once per
-    /// frame. At that size on an M5 MacBook Air, it added 0.3 to 0.7 ms, about a third of the
-    /// blur's cost. Off, it costs nothing: none of it is compiled in. Without compute shaders
-    /// (WebGL2), this has no effect.
+    /// This costs some GPU time and memory. It has no effect without compute shaders (WebGL2).
     pub velocity_history: bool,
 }
 
@@ -1000,6 +989,12 @@ pub fn motion_blur(
         source_color = &color.default_view;
         source_prepared = &prepared.default_view;
     }
+    let (Some(previous_view_binding), Some(previous_view_uniform_offset)) = (
+        previous_view_uniforms.uniforms.binding(),
+        previous_view_uniform_offset,
+    ) else {
+        return;
+    };
     let gather_bind_group = render_device.create_bind_group(
         Some("motion_blur_gather_bind_group"),
         &pipeline_cache.get_bind_group_layout(&motion_blur_pipeline.gather_layout),
@@ -1010,6 +1005,7 @@ pub fn motion_blur(
             (5, &textures.neighbor_max.default_view),
             (6, view_binding.clone()),
             (7, source_prepared),
+            (8, previous_view_binding),
             (9, &blue_noise_view),
             (19, &textures.cross_neighbor_max.default_view),
         )),
@@ -1032,7 +1028,11 @@ pub fn motion_blur(
         render_pass.set_bind_group(
             0,
             &gather_bind_group,
-            &[settings_index.index(), view_uniform_offset.offset],
+            &[
+                settings_index.index(),
+                view_uniform_offset.offset,
+                previous_view_uniform_offset.offset,
+            ],
         );
         render_pass.draw(0..3, 0..1);
         pass_span.end(&mut render_pass);

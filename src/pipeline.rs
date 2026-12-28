@@ -219,6 +219,7 @@ impl MotionBlurPipeline {
                         (5, texture_2d(float)),
                         (6, uniform_buffer::<ViewUniform>(true)),
                         (7, texture_2d(float)),
+                        (8, uniform_buffer::<PreviousViewData>(true)),
                         (9, texture_2d_array(float)),
                         (19, texture_2d(float)),
                     ),
