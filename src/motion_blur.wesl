@@ -448,6 +448,10 @@ const MIN_MOTION: f32 = 0.5;
 const MIN_SPEED_CHANGE: f32 = 0.3;
 @if(VELOCITY_HISTORY)
 const MAX_SPEED_CHANGE: f32 = 3.3;
+/// In pixels. Closer neighbors magnify the rounding of motion vectors, while farther ones are more
+/// often off the surface.
+@if(VELOCITY_HISTORY)
+const NEIGHBOR_DISTANCE: i32 = 8;
 
 /// A point turning steadily moves on a circle, which the camera sees as an ellipse. Its offset from
 /// the pixel, for `s` from -1 to 1 across the exposure and a turn of `theta` in half of that, is
@@ -489,9 +493,9 @@ fn sinc(x: f32) -> f32 {
 /// Fitting every pixel in `prepare` instead took 0.2 ms longer at 1440p on an Apple M5, without
 /// looking any better.
 ///
-/// The turn could also be estimated without history, from how motion varies between neighboring
-/// pixels. That is worse for wheels: they move many pixels per frame, which magnifies the error of
-/// motion vectors that are only a pixel or two apart.
+/// The turn could also always be estimated as in `path_from_neighbors`, without history. That is
+/// worse for wheels: they move many pixels per frame, which magnifies the error of motion vectors
+/// that are only a pixel or two apart.
 @if(COMPUTE_PREPARE && VELOCITY_HISTORY)
 @compute @workgroup_size(TILE_SIZE, TILE_SIZE, 1)
 fn history_fit(@builtin(global_invocation_id) global_id: vec3<u32>) {
@@ -504,7 +508,7 @@ fn history_fit(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let motion = current.on_screen;
     let last = last_history(coords, motion, current.linear_depth);
     // The scale can differ from the last frame's, which could take the sky past the largest `f16`.
-    let last_depth = min(encode_depth(last.depth), F16_MAX);
+    let last_depth = clamp(encode_depth(last.depth), -F16_MAX, F16_MAX);
     let depths = vec2(encode_depth(current.linear_depth), last_depth);
     textureStore(history_output, global_id.xy, vec4(motion, depths));
 
@@ -520,7 +524,7 @@ fn history_fit(@builtin(global_invocation_id) global_id: vec3<u32>) {
     textureStore(turns_output, global_id.xy, vec4(turn, 0.0));
 }
 
-/// Depths are linear, and zero if unknown.
+/// Depths are linear, zero if unknown, and negative where something in front hid the point.
 @if(VELOCITY_HISTORY)
 struct PointHistory {
     motion: vec2<f32>,
@@ -611,6 +615,11 @@ fn last_history(coords: vec2<i32>, motion: vec2<f32>, linear_depth: f32) -> Poin
             return neighbor;
         }
     }
+    let hidden = has_history(last)
+        && last.depth < linear_depth - same_surface_tolerance(linear_depth);
+    if hidden {
+        return PointHistory(vec2(0.0), -linear_depth, 0.0);
+    }
     return unknown;
 }
 
@@ -699,9 +708,77 @@ fn curved_path(
     // differs from this circle.
     if has_history(last) && last.depth_before > 0.0 && abs(theta) > 0.02 {
         let pixel = vec2<f32>(coords) + 0.5;
-        return circle_in_view_space(pixel, motion, linear_depth, last, screen_circle);
+        let p0 = view_position(pixel, linear_depth);
+        let p1 = view_position(pixel - motion, last.depth);
+        let p2 = view_position(pixel - motion - last.motion, last.depth_before);
+        return circle_in_view_space(pixel, motion, p0, p1, p2, screen_circle);
+    }
+    // Not where the history is missing for other reasons: a wheel spinning too fast for its motion
+    // vectors to follow loses it every frame, and its turn from them would be wrong.
+    let uncovered = last.depth < 0.0 || (has_history(last) && last.depth_before < 0.0);
+    if uncovered {
+        return path_from_neighbors(coords, motion, linear_depth, screen_circle);
     }
     return screen_circle;
+}
+
+/// Without this, a spinning wheel smears past its rim for three frames after something passes in
+/// front of it. How a surface turned shows in how motion varies over it. That gives where the point
+/// was in the last two frames, assuming that it turns steadily, within its own plane.
+@if(VELOCITY_HISTORY)
+fn path_from_neighbors(
+    coords: vec2<i32>,
+    motion: vec2<f32>,
+    linear_depth: f32,
+    fallback: Path,
+) -> Path {
+    let step_x = step_on_surface(coords, vec2(NEIGHBOR_DISTANCE, 0), linear_depth);
+    let step_y = step_on_surface(coords, vec2(0, NEIGHBOR_DISTANCE), linear_depth);
+    if all(step_x == vec2(0)) || all(step_y == vec2(0)) {
+        return fallback;
+    }
+    let pixel = vec2<f32>(coords) + 0.5;
+    let pixel_x = pixel + vec2<f32>(step_x);
+    let pixel_y = pixel + vec2<f32>(step_y);
+    let p0 = view_position(pixel, linear_depth);
+    let edge_x = view_position(pixel_x, pixel_linear_depth(coords + step_x)) - p0;
+    let edge_y = view_position(pixel_y, pixel_linear_depth(coords + step_y)) - p0;
+    let normal = normalize(cross(edge_x, edge_y));
+    let p1 = on_plane(pixel - motion, p0, normal);
+    let motion_x = pixel_motion(coords + step_x).on_screen;
+    let motion_y = pixel_motion(coords + step_y).on_screen;
+    let last_edge_x = on_plane(pixel_x - motion_x, p0, normal) - p1;
+    let last_edge_y = on_plane(pixel_y - motion_y, p0, normal) - p1;
+    // A surface that turns within its plane turns both edges by as much, and keeps their lengths.
+    let turn_x = angle_around(normal, last_edge_x, edge_x);
+    let turn_y = angle_around(normal, last_edge_y, edge_y);
+    let stretch_x = length(last_edge_x) / length(edge_x);
+    let stretch_y = length(last_edge_y) / length(edge_y);
+    let mismatch = max(abs(turn_x - turn_y), max(abs(stretch_x - 1.0), abs(stretch_y - 1.0)));
+    // An `f16` rounds by up to 1 / 2048 of its value. For very fast motion, that alone looks like a
+    // turn.
+    let rounding = 2.0 * length(motion) / (2048.0 * f32(NEIGHBOR_DISTANCE));
+    let weight = 1.0 - smoothstep(0.05, 0.1, max(mismatch, rounding));
+    // Negated so that NaN, from a plane as far away as the sky, also falls back.
+    if !(weight > 0.0) {
+        return fallback;
+    }
+    let turn = 0.5 * (turn_x + turn_y);
+    let chord = p0 - p1;
+    let last_chord = chord * cos(turn) - cross(normal, chord) * sin(turn);
+    let path = circle_in_view_space(pixel, motion, p0, p1, p1 - last_chord, fallback);
+    return Path(
+        mix(fallback.velocity, path.velocity, weight),
+        mix(fallback.acceleration, path.acceleration, weight),
+    );
+}
+
+/// Where the ray through `pixel` meets the plane, in view space.
+@if(VELOCITY_HISTORY)
+fn on_plane(pixel: vec2<f32>, plane_origin: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    let start = view_position(pixel, 1.0);
+    let along = view_position(pixel, 2.0) - start;
+    return start + along * (dot(normal, plane_origin - start) / dot(normal, along));
 }
 
 @if(VELOCITY_HISTORY)
@@ -709,18 +786,18 @@ fn angle_around(axis: vec3<f32>, before: vec3<f32>, after: vec3<f32>) -> f32 {
     return atan2(dot(cross(before, after), axis), dot(before, after));
 }
 
-/// Following a circle on screen instead smears wheels and discs seen at an angle past their rims.
+/// The circle through the point's positions in this frame, `p0`, and in the two before it, `p1` and
+/// `p2`. Following a circle on screen instead smears wheels and discs seen at an angle past their
+/// rims.
 @if(VELOCITY_HISTORY)
 fn circle_in_view_space(
     pixel: vec2<f32>,
     motion: vec2<f32>,
-    linear_depth: f32,
-    last: PointHistory,
+    p0: vec3<f32>,
+    p1: vec3<f32>,
+    p2: vec3<f32>,
     fallback: Path,
 ) -> Path {
-    let p0 = view_position(pixel, linear_depth);
-    let p1 = view_position(pixel - motion, last.depth);
-    let p2 = view_position(pixel - motion - last.motion, last.depth_before);
     // In units of one side of the triangle: `to_center` involves its fifth power, which would
     // overflow for something as far away as the sky.
     let unit = max(length(p2 - p0), 1e-30);
