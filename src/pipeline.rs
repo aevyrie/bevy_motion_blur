@@ -427,8 +427,7 @@ impl SpecializedComputePipeline for MotionBlurPipeline {
             shader: self.shader.clone(),
             shader_defs,
             entry_point: Some(entry_point.into()),
-            // Every element of workgroup memory is written before it is read.
-            zero_initialize_workgroup_memory: false,
+            zero_initialize_workgroup_memory: true,
             ..default()
         }
     }

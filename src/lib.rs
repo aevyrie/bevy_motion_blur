@@ -186,9 +186,9 @@ pub struct ReconstructionMotionBlur {
     /// A motion vector is the chord from where a point was a frame ago to where it is now, so
     /// blurring along it is right for things moving in straight lines, but not for things turning
     /// fast: the blur of a spinning wheel streaks across it rather than around it. With this on,
-    /// blur follows the circle through where each point was in the last frames. Where that is
-    /// unknown, for example as a point enters the screen, or where motion changed too abruptly, as
-    /// in a bounce, the blur is straight.
+    /// blur follows the circle through where each point was in the last frames. Where that
+    /// can't be determined, for example as a point enters the screen, or where motion changed too
+    /// abruptly, as in a bounce, the blur is straight.
     ///
     /// This costs some GPU time and memory. It has no effect without compute shaders (WebGL2).
     pub velocity_history: bool,
@@ -210,8 +210,8 @@ pub enum MotionBlurResolution {
     Half,
     /// Blur one of every 4x4 pixels, and fill in the others from them.
     ///
-    /// The cheapest, especially with fewer [`ReconstructionMotionBlur::samples`]. The edges of moving objects are
-    /// visibly rougher, small bright ones look blocky, and blurs of just a few pixels are left out.
+    /// The cheapest. The edges of moving objects are visibly rougher, small bright ones look
+    /// blocky, and blurs of just a few pixels are left out.
     ///
     /// Turning off [`ReconstructionMotionBlur::velocity_history`] makes it cheaper still, but only do so if
     /// nothing spins fast: the blur of a spinning object then smears out past its edges.
@@ -233,10 +233,13 @@ impl Default for ReconstructionMotionBlur {
     fn default() -> Self {
         Self {
             shutter_angle: 0.5,
+            // With 4, dotted lines show around small bright objects, and it only takes up to 6%
+            // less time.
             samples: 8,
             camera_rotation_blur: 1.0,
             camera_translation_blur: 1.0,
             resolution: MotionBlurResolution::Half,
+            // The default in Unreal Engine.
             max_blur: 0.05,
             velocity_history: true,
         }
