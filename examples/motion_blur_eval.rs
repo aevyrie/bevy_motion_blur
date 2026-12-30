@@ -148,7 +148,8 @@ fn main() {
         _ => Scene::Destruction,
     };
     // WebGL2 has no deferred renderer, SSAO or SSR: the web build uses the forward renderer.
-    let deferred = std::env::var("MB_MSAA").is_err() && std::env::var("MB_FORWARD").is_err() && !cfg!(target_arch = "wasm32");
+    let deferred = std::env::var("MB_MSAA").is_err() && std::env::var("MB_FORWARD").is_err() && !cfg!(target_arch = "wasm32")
+        && std::env::var("MB_PLAY").is_err();
     let mut default_plugins = DefaultPlugins.build(); // TEMP-MB-TIMING
     if cfg!(target_arch = "wasm32") {
         default_plugins = default_plugins
@@ -165,6 +166,11 @@ fn main() {
                 meta_check: bevy::asset::AssetMetaCheck::Never,
                 ..default()
             });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::var("MB_PLAY").is_ok() {
+        // Rendering a frame behind the input would make the camera lag, and can hang on exit.
+        default_plugins = default_plugins.disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>();
     }
     if std::env::var("MB_GPU_TIMING").is_ok_and(|v| !v.is_empty() && v != "0") { // TEMP-MB-TIMING
         default_plugins = default_plugins.set(bevy::render::RenderPlugin { // TEMP-MB-TIMING
@@ -695,7 +701,7 @@ fn setup_camera(
     if std::env::var("MB_NOBLOOM").is_ok() {
         camera.remove::<Bloom>();
     }
-    if cfg!(target_arch = "wasm32") {
+    if play {
         // Without anti-aliasing, specular highlights shimmer. TAA is what games pair motion blur
         // with; the page can switch to SMAA or none.
         camera.insert((Msaa::Off, bevy::anti_alias::taa::TemporalAntiAliasing::default()));
@@ -725,6 +731,10 @@ fn setup_camera(
     }
     if *scene == Scene::NightStreet {
         camera.insert(Exposure { ev100: 6.0 });
+    }
+    if play && blur && *implementation == Impl::New {
+        // The plugin's defaults, which the report's runs leave to their environment variables.
+        camera.insert(ReconstructionMotionBlur::default());
     }
     if play {
         commands.insert_resource(Play::default());
@@ -790,9 +800,7 @@ struct Orbit(Option<OrbitCamera>);
 struct OrbitCamera {
     /// Where your input has moved the camera to.
     target: OrbitPose,
-    /// Where the camera is. It eases toward `target` while the scene plays: mouse input arrives
-    /// less often than frames render, and a camera that moves only on some frames gets camera
-    /// blur only on those frames, which flickers.
+    /// Where the camera is, just behind `target`.
     current: OrbitPose,
     /// The scene's camera when you took over, which resetting the view restores.
     home: Transform,
@@ -810,15 +818,6 @@ impl OrbitPose {
     fn rotation(&self) -> Quat {
         Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0)
     }
-
-    fn lerp(self, to: OrbitPose, s: f32) -> OrbitPose {
-        OrbitPose {
-            pivot: self.pivot.lerp(to.pivot, s),
-            yaw: self.yaw + (to.yaw - self.yaw) * s,
-            pitch: self.pitch + (to.pitch - self.pitch) * s,
-            distance: self.distance + (to.distance - self.distance) * s,
-        }
-    }
 }
 
 /// Left drag orbits, right or middle drag pans, and the wheel zooms. This runs after the scenes'
@@ -828,8 +827,8 @@ fn orbit_camera(
     motion: Res<bevy::input::mouse::AccumulatedMouseMotion>,
     scroll: Res<bevy::input::mouse::AccumulatedMouseScroll>,
     play: Res<Play>,
-    frame: Res<bevy::diagnostic::FrameCount>,
     time: Res<Time>,
+    frame: Res<bevy::diagnostic::FrameCount>,
     mut orbit: ResMut<Orbit>,
     mut camera: Single<&mut Transform, With<Camera3d>>,
 ) {
@@ -864,12 +863,15 @@ fn orbit_camera(
     t.distance = (t.distance * (-zoom * 0.1).exp()).clamp(0.2, 500.0);
     // Paused, the camera moves only at the start of a frame pair, so the paused frame shows the
     // scene's motion and none of the camera's.
-    if play.paused {
-        if !play.holds_pair(frame.0) {
-            o.current = o.target;
-        }
-    } else {
-        o.current = o.current.lerp(o.target, 1.0 - (-time.delta_secs() * 20.0).exp());
+    if !play.holds_pair(frame.0) {
+        // Mouse input arrives in some frames and not in others. In seconds, about the delay added.
+        const SMOOTHING: f32 = 0.03;
+        let blend = 1.0 - ops::exp(-time.delta_secs() / SMOOTHING);
+        let (current, target) = (&mut o.current, &o.target);
+        current.pivot = current.pivot.lerp(target.pivot, blend);
+        current.yaw = current.yaw.lerp(target.yaw, blend);
+        current.pitch = current.pitch.lerp(target.pitch, blend);
+        current.distance = current.distance.lerp(target.distance, blend);
     }
     // Written on every frame, also when held, because the scene's camera animation ran first.
     let rotation = o.current.rotation();
@@ -1020,7 +1022,7 @@ fn play_controls(
         return;
     };
     if keys.just_pressed(KeyCode::Space) {
-        *shutter_angle = if *shutter_angle > 0.0 { 0.0 } else { 0.25 };
+        *shutter_angle = if *shutter_angle > 0.0 { 0.0 } else { 0.5 };
     }
     if keys.just_pressed(KeyCode::ArrowUp) {
         *shutter_angle = (*shutter_angle + 0.05).min(2.0);

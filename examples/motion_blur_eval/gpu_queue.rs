@@ -110,7 +110,8 @@ fn note_exit(mut exit: MessageReader<AppExit>, queue: Res<GpuQueue>) {
 /// Render world, before anything is recorded: holds a slot for work frames, spaces out the rest.
 fn begin_frame(queue: Res<GpuQueue>, device: Res<RenderDevice>, mut last: Local<Option<Instant>>) {
     let sh = &queue.0;
-    if sh.addr.is_none() {
+    // A slot taken while exiting would never be released.
+    if sh.addr.is_none() || sh.exiting.load(Relaxed) {
         return;
     }
     if !sh.working.load(Relaxed) {
